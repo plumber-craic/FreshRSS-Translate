@@ -125,38 +125,38 @@ class TranslateExtension extends Minz_Extension {
         
         $feedId = $entry->feed()->id();
         $targetLang = FreshRSS_Context::$user_conf->TargetLanguage ?? 'en';
-        
-        if (isset(FreshRSS_Context::$user_conf->TranslateTitles[$feedId]) && 
-            FreshRSS_Context::$user_conf->TranslateTitles[$feedId] == '1') {
-            $title = $entry->title();
-            
-            $translateController = new TranslateExtensionController();
-            $translatedTitle = $translateController->translate($title, $targetLang, false, $feedId);
-            
-            if (!empty($translatedTitle)) {
-                $entry->_title($translatedTitle);
-            }
+
+        if (!isset(FreshRSS_Context::$user_conf->TranslateTitles[$feedId]) ||
+            FreshRSS_Context::$user_conf->TranslateTitles[$feedId] != '1') {
+            return $entry;
         }
-        
+
+        $translateController = new TranslateExtensionController();
+        $translatedTitle = $translateController->translate($entry->title(), $targetLang, false, $feedId);
+        if (!empty($translatedTitle)) {
+            $entry->_title($translatedTitle);
+        }
+        // Language the service detected in the title (LibreTranslate, Google), used to skip the body below
+        $titleLanguage = $translateController->lastDetectedLanguage;
+
         // Also translate content for enabled feeds, unless the user turned content translation off
-        if (isset(FreshRSS_Context::$user_conf->TranslateTitles[$feedId]) && 
-            FreshRSS_Context::$user_conf->TranslateTitles[$feedId] == '1' &&
-            self::isContentTranslationEnabled()) {
-            $content = $entry->content();
-            if (trim($content) === '') {
-                // Nothing to translate
-            } elseif (mb_strlen($content, 'UTF-8') > self::MAX_CONTENT_CHARS) {
-                TranslateExtensionService::debug('content too long (' . mb_strlen($content, 'UTF-8') . ' chars), keeping original (feed ' . $feedId . ')');
-            } else {
-                $translateController = new TranslateExtensionController();
-                $translatedContent = $translateController->translate($content, $targetLang, true, $feedId);
-                
-                if (!empty($translatedContent)) {
-                    $entry->_content($translatedContent);
-                }
+        if (!self::isContentTranslationEnabled()) {
+            return $entry;
+        }
+        $content = $entry->content();
+        if (trim($content) === '') {
+            // Nothing to translate
+        } elseif (TranslateExtensionService::isSameLanguage($titleLanguage, $targetLang)) {
+            TranslateExtensionService::debug('title detected as ' . $titleLanguage . ' (= target), not translating content (feed ' . $feedId . ')');
+        } elseif (mb_strlen($content, 'UTF-8') > self::MAX_CONTENT_CHARS) {
+            TranslateExtensionService::debug('content too long (' . mb_strlen($content, 'UTF-8') . ' chars), keeping original (feed ' . $feedId . ')');
+        } else {
+            $translatedContent = $translateController->translate($content, $targetLang, true, $feedId);
+            if (!empty($translatedContent)) {
+                $entry->_content($translatedContent);
             }
         }
-        
+
         return $entry;
     }
 

@@ -11,6 +11,9 @@ class TranslateExtensionController {
      */
     public const GOOGLE_MAX_CONTENT_CHARS = 5000;
 
+    /** @var string|null source language detected during the last successful translate() call, if the service reports it */
+    public $lastDetectedLanguage = null;
+
     /**
      * Translate $text. Never throws: on any failure (service down, suspended, time budget used up,
      * unexpected error) the original $text is returned.
@@ -22,6 +25,7 @@ class TranslateExtensionController {
         if (empty($text)) {
             return '';
         }
+        $this->lastDetectedLanguage = null;
         $feedSuffix = $feedId !== null ? ' (feed ' . $feedId . ')' : '';
         try {
             $serviceType = FreshRSS_Context::$user_conf->TranslateService ?? 'google';
@@ -72,6 +76,7 @@ class TranslateExtensionController {
                 TranslateExtensionService::addSpent(microtime(true) - $startedAt);
             }
             if ($result !== '') {
+                $this->lastDetectedLanguage = $service->lastDetectedLanguage;
                 $service->recordSuccess();
                 return $result;
             }

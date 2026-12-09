@@ -266,6 +266,20 @@ check('TypeError inside translation: original text kept', $e->t === 'Hello' && c
     logLines()[0] ?? '');
 
 fresh();
+useLibre("$base/samelang");
+$e = $ext->translateEntry(new StubEntry(20, 'Nederlandse titel', '<p>Nederlandse tekst</p>'));
+check('detectedLanguage = target: content not requested (1 request), no failure logged',
+    $e->c === '<p>Nederlandse tekst</p>' && hits() === 1 && logLines() === [], 'requests: ' . hits() . ' ' . json_encode(logLines()));
+fresh();
+useLibre("$base/ok");
+$e = $ext->translateEntry(new StubEntry(20, 'English title', '<p>Body</p>'));
+check('detectedLanguage != target: content translated', $e->c === 'NL[html]: <p>Body</p>' && hits() === 2);
+check('language match uses the primary subtag', TranslateExtensionService::isSameLanguage('en', 'en-US')
+    && TranslateExtensionService::isSameLanguage('zh-Hans', 'zh') && TranslateExtensionService::isSameLanguage('NL', 'nl')
+    && !TranslateExtensionService::isSameLanguage('auto', 'auto') && !TranslateExtensionService::isSameLanguage(null, 'nl')
+    && !TranslateExtensionService::isSameLanguage('fa', 'nl'));
+
+fresh();
 FreshRSS_Context::$user_conf = new StubUserConf(['TranslateService' => 'google', 'TargetLanguage' => 'nl',
     'TranslateTitles' => [20 => '1'], 'DebugLogging' => '1']);
 $long = '<p>' . str_repeat('x', TranslateExtensionController::GOOGLE_MAX_CONTENT_CHARS) . '</p>';

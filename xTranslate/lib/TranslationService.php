@@ -43,6 +43,11 @@ class TranslateExtensionService {
     public $lastStatus = 0;
     /** @var int cURL error number of the last request (0 = none) */
     public $lastCurlErrno = 0;
+    /**
+     * @var string|null source language the service detected in the last successful request
+     * (LibreTranslate: detectedLanguage.language; Google: response[2]); null when not reported (DeepLX).
+     */
+    public $lastDetectedLanguage = null;
 
     public function __construct($serviceType) {
         $this->serviceType = $serviceType;
@@ -261,6 +266,18 @@ class TranslateExtensionService {
         self::$timeBudgetOverride = $seconds;
     }
 
+    /**
+     * True when $detected (as reported by a service) is the same language as $target, comparing the
+     * primary language subtag only: "en" = "en-US", "zh" = "zh-Hans", "pt" = "pt-BR".
+     */
+    public static function isSameLanguage(?string $detected, ?string $target): bool {
+        $primary = static function (?string $code): string {
+            return strtolower((string)preg_replace('/[-_].*$/', '', trim((string)$code)));
+        };
+        $d = $primary($detected);
+        return $d !== '' && $d !== 'auto' && $d === $primary($target);
+    }
+
     /** One-line, at most $max characters (plus an ellipsis) version of $text for debug logs. */
     public static function snippet(?string $text, int $max = 200): string {
         $text = preg_replace('/\s+/u', ' ', (string)$text) ?? (string)$text;
@@ -279,6 +296,7 @@ class TranslateExtensionService {
         $this->lastError = '';
         $this->lastStatus = 0;
         $this->lastCurlErrno = 0;
+        $this->lastDetectedLanguage = null;
         switch ($this->serviceType) {
             case 'deeplx':
                 return $this->translateWithDeeplx($text, $targetLang);
@@ -393,6 +411,10 @@ class TranslateExtensionService {
         }
 
         if (isset($response['translatedText']) && is_string($response['translatedText']) && $response['translatedText'] !== '') {
+            // With source=auto, LibreTranslate reports {"detectedLanguage": {"confidence": 90, "language": "fa"}}
+            if (isset($response['detectedLanguage']['language']) && is_string($response['detectedLanguage']['language'])) {
+                $this->lastDetectedLanguage = $response['detectedLanguage']['language'];
+            }
             return mb_convert_encoding($response['translatedText'], 'UTF-8', 'UTF-8');
         }
         $this->lastError = isset($response['error']) ? 'API error' : 'unexpected response structure';
@@ -430,6 +452,9 @@ class TranslateExtensionService {
         }
         if ($translatedText === '') {
             $this->lastError = 'empty translation';
+        } elseif (isset($response[2]) && is_string($response[2]) && $response[2] !== '') {
+            // With sl=auto, gtx puts the detected source language in $response[2], e.g. "fa"
+            $this->lastDetectedLanguage = $response[2];
         }
 
         return $translatedText;

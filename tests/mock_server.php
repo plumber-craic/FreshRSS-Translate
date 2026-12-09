@@ -21,7 +21,11 @@ function json_out(int $status, array $data): void {
 
 switch ($segment) {
     case 'ok':      // LibreTranslate-style success; echoes the requested format so tests can check it
-        json_out(200, ['translatedText' => 'NL[' . ($req['format'] ?? '?') . ']: ' . ($req['q'] ?? '')]);
+        json_out(200, ['translatedText' => 'NL[' . ($req['format'] ?? '?') . ']: ' . ($req['q'] ?? ''),
+            'detectedLanguage' => ['confidence' => 90, 'language' => 'en']]);
+        break;
+    case 'samelang': // source already in the target language (tests use target "nl")
+        json_out(200, ['translatedText' => (string)($req['q'] ?? ''), 'detectedLanguage' => ['confidence' => 95, 'language' => 'nl']]);
         break;
     case 'delay':   // success after 0.6 s, for the time-budget test
         usleep(600000);

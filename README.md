@@ -50,6 +50,8 @@ Choose from three translation providers:
   left untranslated. With LibreTranslate, content is sent as HTML (`format: html`) so markup is kept.
   Google Translate only gets content up to 5,000 characters (it takes the text in the URL);
   longer articles keep their original body, titles are still translated.
+  If LibreTranslate or Google reports that the title is already in the target language, the body
+  is not sent at all (DeepLX doesn't report the source language, so it always gets the body).
 - **Time budget per refresh**: How long (in seconds, default 60, max. 900) the extension may spend
   waiting for the translation service during one feed refresh. Only time spent on translation
   requests counts, not the time FreshRSS needs to fetch feeds. The cron job refreshes all users in
