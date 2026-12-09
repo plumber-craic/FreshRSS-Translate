@@ -2,7 +2,8 @@
 
 `Translate` is a plugin for [FreshRSS](https://github.com/FreshRSS/FreshRSS) that translates feed titles and content to your chosen target language. Users can select from DeeplX, Google Translate, or LibreTranslate services.
 
-This is a fork of [jacob2826's TranslateTitlesCN](https://github.com/jacob2826/FreshRSS-TranslateTitlesCN), that translates to your language of choice.
+This is a maintained fork of [plumber-craic/FreshRSS-Translate](https://github.com/plumber-craic/FreshRSS-Translate),
+which is itself a fork of [jacob2826's TranslateTitlesCN](https://github.com/jacob2826/FreshRSS-TranslateTitlesCN), that translates to your language of choice.
 - **Target language selection** - Translate to any language, not just Chinese
 - **Content translation** - Translate article content in addition to titles
 
@@ -43,8 +44,13 @@ Choose from three translation providers:
 ### Configuration Options
 
 - **Target Language**: Select your desired target language for translations
-- **Per-Feed Translation**: Enable/disable title translation for each feed individually
-- **Content Translation**: Enable/disable content translation for each feed individually
+- **Per-Feed Translation**: Enable/disable translation for each feed individually
+- **Translate article content**: When on (the default), the article body is translated too for the
+  selected feeds, not only the title. Empty content and content longer than 20,000 characters is
+  left untranslated. With LibreTranslate, content is sent as HTML (`format: html`) so markup is kept.
+- **Debug logging**: Off by default. Failures are always logged as one short line starting with
+  `xTranslate:`. When on, request URLs, HTTP status and short (max. 200 characters)
+  request/response snippets are logged too; these can contain article text.
 
 ## Notes
 
@@ -57,6 +63,29 @@ Choose from three translation providers:
   certificate, either give it a certificate from a trusted CA (e.g. Let's Encrypt), add your
   CA to the system trust store used by PHP/cURL, or, when LibreTranslate runs on the same host,
   use plain `http://127.0.0.1:<port>`.
+
+- If a translation service fails 3 times in a row (or answers HTTP 429/403), it is not called
+  again for the rest of that feed refresh, and articles keep their original title and content.
+  Translation is also limited to 60 seconds per refresh run, so a slow or blocked service can
+  no longer stop feeds from being refreshed. Articles skipped this way are not translated later.
+
+## Development
+
+`php tests/run.php` runs a CLI test of the HTTP helper, circuit breaker and time budget against
+a local `php -S` mock server (takes about 25 seconds). The tests are not loaded by the extension.
+
+## Changelog
+
+### 0.1.0 (fork)
+- Use cURL instead of `file_get_contents()` for all requests (the `http://` stream wrapper was
+  not available in some PHP-FPM setups). TLS certificates are now verified for LibreTranslate too.
+- New setting "Translate article content" (default on). LibreTranslate receives content as HTML.
+  Empty or very long (>20,000 characters) content is skipped.
+- Google Translate: content is no longer cut off after the first sentence.
+- Logging: failures only, one short line each; new "Debug logging" setting for details.
+- Circuit breaker (3 consecutive failures, or HTTP 429/403) and a 60 s translation time budget per run.
+  At most 1 retry, never on 429/403. Fixed an endless retry loop when a service kept failing.
+- DeepLX: removed the random 1–3 s delay before every request.
 
 ## License
 
