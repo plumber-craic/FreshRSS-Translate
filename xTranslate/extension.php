@@ -4,6 +4,8 @@ require_once(__DIR__ . '/lib/TranslationService.php');
 
 class TranslateExtension extends Minz_Extension {
     private const ApiUrl = 'http://localhost:1188/translate';
+    /** Content longer than this (in characters) is left untranslated. */
+    public const MAX_CONTENT_CHARS = 20000;
 
     public function init() {
         error_log('Translate: Plugin initializing...');
@@ -75,6 +77,9 @@ class TranslateExtension extends Minz_Extension {
             $libreApiKey = Minz_Request::param('LibreApiKey', '');
             FreshRSS_Context::$user_conf->LibreApiKey = $libreApiKey;
 
+            // Unchecked checkboxes are not posted, so store an explicit '0'.
+            FreshRSS_Context::$user_conf->TranslateContent = Minz_Request::paramBoolean('TranslateContent') ? '1' : '0';
+
             $saveResult = FreshRSS_Context::$user_conf->save();
             error_log("Translate: Config save result: " . ($saveResult ? 'success' : 'failed'));
             
@@ -101,6 +106,9 @@ class TranslateExtension extends Minz_Extension {
         }
         if (isset(FreshRSS_Context::$user_conf->LibreApiKey)) {
             unset(FreshRSS_Context::$user_conf->LibreApiKey);
+        }
+        if (FreshRSS_Context::$user_conf->hasParam('TranslateContent')) {
+            FreshRSS_Context::$user_conf->TranslateContent = null;
         }
         FreshRSS_Context::$user_conf->save();
     }
@@ -136,14 +144,19 @@ class TranslateExtension extends Minz_Extension {
             }
         }
         
-        // Also translate content for enabled feeds
+        // Also translate content for enabled feeds, unless the user turned content translation off
         if (isset(FreshRSS_Context::$user_conf->TranslateTitles[$feedId]) && 
-            FreshRSS_Context::$user_conf->TranslateTitles[$feedId] == '1') {
+            FreshRSS_Context::$user_conf->TranslateTitles[$feedId] == '1' &&
+            self::isContentTranslationEnabled()) {
             $content = $entry->content();
-            if (!empty($content)) {
+            if (trim($content) === '') {
+                // Nothing to translate
+            } elseif (mb_strlen($content, 'UTF-8') > self::MAX_CONTENT_CHARS) {
+                error_log("Translate: content too long (" . mb_strlen($content, 'UTF-8') . " chars), keeping original");
+            } else {
                 error_log("Translating content...");
                 $translateController = new TranslateExtensionController();
-                $translatedContent = $translateController->translate($content, $targetLang);
+                $translatedContent = $translateController->translate($content, $targetLang, true);
                 
                 if (!empty($translatedContent)) {
                     $entry->_content($translatedContent);
@@ -152,6 +165,15 @@ class TranslateExtension extends Minz_Extension {
         }
         
         return $entry;
+    }
+
+    /** Content translation is ON unless the user explicitly saved it as off (missing value = ON). */
+    public static function isContentTranslationEnabled(): bool {
+        $conf = FreshRSS_Context::$user_conf;
+        if ($conf === null || !$conf->hasParam('TranslateContent')) {
+            return true;
+        }
+        return (string)$conf->TranslateContent !== '0';
     }
 
     private function listUsers() {

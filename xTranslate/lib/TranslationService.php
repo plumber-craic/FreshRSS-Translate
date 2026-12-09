@@ -14,12 +14,16 @@ class TranslateExtensionService {
         $this->libreApiKey = FreshRSS_Context::$user_conf->LibreApiKey;
     }
 
-    public function translate($text, $targetLang = 'zh') {
+    /**
+     * @param bool $isHtml true for HTML content. Only LibreTranslate has a documented HTML mode
+     *                     (format=html); Google (gtx) and DeepLX receive the text unchanged.
+     */
+    public function translate($text, $targetLang = 'zh', $isHtml = false) {
         switch ($this->serviceType) {
             case 'deeplx':
                 return $this->translateWithDeeplx($text, $targetLang);
             case 'libre':
-                return $this->translateWithLibre($text, $targetLang);
+                return $this->translateWithLibre($text, $targetLang, $isHtml);
             default:
                 return $this->translateWithGoogle($text, $targetLang);
         }
@@ -61,7 +65,7 @@ class TranslateExtensionService {
         ];
     }
 
-    private function translateWithLibre($text, $targetLang) {
+    private function translateWithLibre($text, $targetLang, $isHtml = false) {
         if (empty($text)) {
             return '';
         }
@@ -72,7 +76,7 @@ class TranslateExtensionService {
             'q' => $text,
             'source' => 'auto',
             'target' => $targetLang,
-            'format' => 'text'
+            'format' => $isHtml ? 'html' : 'text'
         );
         
         if (!empty($this->libreApiKey)) {
@@ -149,9 +153,16 @@ class TranslateExtensionService {
             }
 
             $response = json_decode((string)$res['body'], true);
-            if (!empty($response[0][0][0])) {
-                $translatedText = $response[0][0][0];
-            } else {
+            // $response[0] is a list of segments (roughly one per sentence): [translated, original, ...].
+            // Join all of them; taking only [0][0][0] truncated multi-sentence text to its first segment.
+            if (is_array($response) && isset($response[0]) && is_array($response[0])) {
+                foreach ($response[0] as $segment) {
+                    if (is_array($segment) && isset($segment[0]) && is_string($segment[0])) {
+                        $translatedText .= $segment[0];
+                    }
+                }
+            }
+            if ($translatedText === '') {
                 throw new Exception("Google Translate API returned an empty translation.");
             }
         } catch (Exception $e) {

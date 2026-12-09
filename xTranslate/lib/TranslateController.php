@@ -1,7 +1,8 @@
 <?php
 require_once(__DIR__ . '/TranslationService.php');
 class TranslateExtensionController {
-    public function translate($text, $targetLang = 'zh') {
+    /** @param bool $isHtml true when $text is HTML article content (lets services that support it preserve markup) */
+    public function translate($text, $targetLang = 'zh', $isHtml = false) {
         if (empty($text)) {
             error_log("Translate: Empty text provided");
             return '';
@@ -14,7 +15,7 @@ class TranslateExtensionController {
         error_log("Translate: Service: " . $serviceType . ", Text: " . $text);
         while ($attempts < 2) {
             try {
-                $translatedText = $translationService->translate($text, $targetLang);
+                $translatedText = $translationService->translate($text, $targetLang, $isHtml);
                 if (!empty($translatedText)) {
                     error_log("Translate: Translation successful: " . $translatedText);
                     break;
@@ -31,7 +32,7 @@ class TranslateExtensionController {
             error_log("Translate: DeeplX failed, falling back to Google Translate");
             $translationService = new TranslateExtensionService('google');
             try {
-                $translatedText = $translationService->translate($text, $targetLang);
+                $translatedText = $translationService->translate($text, $targetLang, $isHtml);
                 if (!empty($translatedText)) {
                     error_log("Translate: Google Translate fallback successful: " . $translatedText);
                 }

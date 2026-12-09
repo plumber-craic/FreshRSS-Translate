@@ -46,6 +46,17 @@
     </div>
     
     <div class="form-group">
+        <label class="group-name" for="translate-content">Translate article content:</label>
+        <div class="group-controls">
+            <label class="checkbox" for="translate-content">
+                <input type="checkbox" id="translate-content" name="TranslateContent" value="1" <?php echo TranslateExtension::isContentTranslationEnabled() ? 'checked="checked"' : ''; ?>>
+                Also translate the article body (not only the title) for the feeds selected below.
+                Content longer than <?php echo TranslateExtension::MAX_CONTENT_CHARS; ?> characters is left untranslated.
+            </label>
+        </div>
+    </div>
+
+    <div class="form-group">
         <label class="group-name">Feed Translation Settings:</label>
         <div class="group-controls">
             <?php 
