@@ -48,28 +48,15 @@ class TranslateExtension extends Minz_Extension {
 
     public function handleConfigureAction() {
         if (Minz_Request::isPost()) {
-            $translateService = Minz_Request::param('TranslateService', 'google');
-            FreshRSS_Context::$user_conf->TranslateService = $translateService;
-            
-            $targetLanguage = Minz_Request::param('TargetLanguageCode', 'en');
-            FreshRSS_Context::$user_conf->TargetLanguage = $targetLanguage;
-            
-            $translateTitles = Minz_Request::param('TranslateTitles', array());
-            
-            if (!is_array($translateTitles)) {
-                $translateTitles = array();
-            }
-            
-            FreshRSS_Context::$user_conf->TranslateTitles = $translateTitles;
-            
-            $deeplxApiUrl = Minz_Request::param('DeeplxApiUrl', self::ApiUrl);
-            FreshRSS_Context::$user_conf->DeeplxApiUrl = $deeplxApiUrl;
-
-            $libreApiUrl = Minz_Request::param('LibreApiUrl', 'http://localhost:5000');
-            FreshRSS_Context::$user_conf->LibreApiUrl = $libreApiUrl;
-
-            $libreApiKey = Minz_Request::param('LibreApiKey', '');
-            FreshRSS_Context::$user_conf->LibreApiKey = $libreApiKey;
+            // Typed replacements for the deprecated Minz_Request::param(). Like param(), paramString()
+            // and paramArray() HTML-escape by default; keep that, because stored values were always
+            // escaped and configure.phtml prints them without escaping again.
+            FreshRSS_Context::$user_conf->TranslateService = self::postedString('TranslateService', 'google');
+            FreshRSS_Context::$user_conf->TargetLanguage = self::postedString('TargetLanguageCode', 'en');
+            FreshRSS_Context::$user_conf->TranslateTitles = Minz_Request::paramArray('TranslateTitles');
+            FreshRSS_Context::$user_conf->DeeplxApiUrl = self::postedString('DeeplxApiUrl', self::ApiUrl);
+            FreshRSS_Context::$user_conf->LibreApiUrl = self::postedString('LibreApiUrl', 'http://localhost:5000');
+            FreshRSS_Context::$user_conf->LibreApiKey = self::postedString('LibreApiKey', '');
 
             // Unchecked checkboxes are not posted, so store an explicit '0'.
             FreshRSS_Context::$user_conf->TranslateContent = Minz_Request::paramBoolean('TranslateContent') ? '1' : '0';
@@ -166,6 +153,11 @@ class TranslateExtension extends Minz_Extension {
         }
         
         return $entry;
+    }
+
+    /** Posted string (HTML-escaped, trimmed), or $default when the field was not posted at all (as param() did). */
+    private static function postedString(string $key, string $default): string {
+        return Minz_Request::hasParam($key) ? Minz_Request::paramString($key) : $default;
     }
 
     /** Content translation is ON unless the user explicitly saved it as off (missing value = ON). */
