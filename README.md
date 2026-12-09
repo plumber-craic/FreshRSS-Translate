@@ -48,6 +48,8 @@ Choose from three translation providers:
 - **Translate article content**: When on (the default), the article body is translated too for the
   selected feeds, not only the title. Empty content and content longer than 20,000 characters is
   left untranslated. With LibreTranslate, content is sent as HTML (`format: html`) so markup is kept.
+  Google Translate only gets content up to 5,000 characters (it takes the text in the URL);
+  longer articles keep their original body, titles are still translated.
 - **Debug logging**: Off by default. Failures are always logged as one short line starting with
   `xTranslate:`. When on, request URLs, HTTP status and short (max. 200 characters)
   request/response snippets are logged too; these can contain article text.
@@ -81,7 +83,8 @@ a local `php -S` mock server (takes about 25 seconds). The tests are not loaded 
   not available in some PHP-FPM setups). TLS certificates are now verified for LibreTranslate too.
 - New setting "Translate article content" (default on). LibreTranslate receives content as HTML.
   Empty or very long (>20,000 characters) content is skipped.
-- Google Translate: content is no longer cut off after the first sentence.
+- Google Translate: content is no longer cut off after the first sentence. Content over 5,000
+  characters is not sent to Google (too long for its URL-based API).
 - Logging: failures only, one short line each; new "Debug logging" setting for details.
 - Circuit breaker (3 consecutive failures, or HTTP 429/403) and a 60 s translation time budget per run.
   At most 1 retry, never on 429/403. Fixed an endless retry loop when a service kept failing.

@@ -217,5 +217,14 @@ $e = $ext->translateEntry(new StubEntry(20, 'Hello', 'Body'));
 check('TypeError inside translation: original text kept', $e->t === 'Hello' && countLog('unexpected TypeError in translation') >= 1,
     logLines()[0] ?? '');
 
+fresh();
+FreshRSS_Context::$user_conf = new StubUserConf(['TranslateService' => 'google', 'TargetLanguage' => 'nl',
+    'TranslateTitles' => [20 => '1'], 'DebugLogging' => '1']);
+$long = '<p>' . str_repeat('x', TranslateExtensionController::GOOGLE_MAX_CONTENT_CHARS) . '</p>';
+$t0 = microtime(true);
+$out = $c->translate($long, 'nl', true, 20);
+check('google: content over 5,000 chars not sent, original kept', $out === $long
+    && countLog('google: content too long') === 1 && countLog('google request') === 0 && microtime(true) - $t0 < 1);
+
 echo "\n" . ($failed === 0 ? "ALL TESTS PASSED" : "$failed TEST(S) FAILED") . "\n";
 exit($failed === 0 ? 0 : 1);

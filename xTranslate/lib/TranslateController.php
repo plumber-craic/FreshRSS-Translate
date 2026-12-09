@@ -5,6 +5,11 @@ class TranslateExtensionController {
     public const MAX_RETRIES = 1;
     /** Backoff before the retry, in milliseconds. */
     public const RETRY_BACKOFF_MS = 500;
+    /**
+     * Google (gtx) takes the text in the GET query string; long content gives a URL Google rejects.
+     * Content above this many characters is not sent to Google (also not as DeepLX fallback).
+     */
+    public const GOOGLE_MAX_CONTENT_CHARS = 5000;
 
     /**
      * Translate $text. Never throws: on any failure (service down, suspended, time budget used up,
@@ -45,6 +50,11 @@ class TranslateExtensionController {
     private function translateWith(string $serviceType, string $text, string $targetLang, bool $isHtml, string $feedSuffix, string $label): string {
         $service = new TranslateExtensionService($serviceType);
         if ($service->isSuspended()) {
+            return '';
+        }
+        if ($serviceType !== 'deeplx' && $serviceType !== 'libre' && $isHtml
+            && mb_strlen($text, 'UTF-8') > self::GOOGLE_MAX_CONTENT_CHARS) {
+            TranslateExtensionService::debug('google: content too long (' . mb_strlen($text, 'UTF-8') . ' chars), keeping original' . $feedSuffix);
             return '';
         }
 
