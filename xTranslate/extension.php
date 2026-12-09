@@ -4,17 +4,16 @@ require_once(__DIR__ . '/lib/TranslationService.php');
 
 class TranslateExtension extends Minz_Extension {
     private const ApiUrl = 'http://localhost:1188/translate';
+    /** Content longer than this (in characters) is left untranslated. */
+    public const MAX_CONTENT_CHARS = 20000;
 
     public function init() {
-        error_log('Translate: Plugin initializing...');
-        
         if (!extension_loaded('mbstring')) {
-            error_log('Translate plugin requires PHP mbstring extension');
+            error_log('xTranslate: requires the PHP mbstring extension');
         }
         
         if (php_sapi_name() == 'cli') {
             if (!FreshRSS_Context::$user_conf) {
-                error_log('Translate: No user context in CLI mode');
                 $username = 'default';
                 FreshRSS_Context::$user_conf = new FreshRSS_UserConfiguration($username);
                 FreshRSS_Context::$user_conf->load();
@@ -45,41 +44,27 @@ class TranslateExtension extends Minz_Extension {
         }
 
         FreshRSS_Context::$user_conf->save();
-
-        error_log('Translate: Hooks registered');
     }
 
     public function handleConfigureAction() {
         if (Minz_Request::isPost()) {
-            $translateService = Minz_Request::param('TranslateService', 'google');
-            FreshRSS_Context::$user_conf->TranslateService = $translateService;
-            
-            $targetLanguage = Minz_Request::param('TargetLanguageCode', 'en');
-            FreshRSS_Context::$user_conf->TargetLanguage = $targetLanguage;
-            
-            $translateTitles = Minz_Request::param('TranslateTitles', array());
-            error_log("Translate: Saving translation config: " . json_encode($translateTitles));
-            
-            if (!is_array($translateTitles)) {
-                $translateTitles = array();
+            // Typed replacements for the deprecated Minz_Request::param(). Like param(), paramString()
+            // and paramArray() HTML-escape by default; keep that, because stored values were always
+            // escaped and configure.phtml prints them without escaping again.
+            FreshRSS_Context::$user_conf->TranslateService = self::postedString('TranslateService', 'google');
+            FreshRSS_Context::$user_conf->TargetLanguage = self::postedString('TargetLanguageCode', 'en');
+            FreshRSS_Context::$user_conf->TranslateTitles = Minz_Request::paramArray('TranslateTitles');
+            FreshRSS_Context::$user_conf->DeeplxApiUrl = self::postedString('DeeplxApiUrl', self::ApiUrl);
+            FreshRSS_Context::$user_conf->LibreApiUrl = self::postedString('LibreApiUrl', 'http://localhost:5000');
+            FreshRSS_Context::$user_conf->LibreApiKey = self::postedString('LibreApiKey', '');
+
+            // Unchecked checkboxes are not posted, so store an explicit '0'.
+            FreshRSS_Context::$user_conf->TranslateContent = Minz_Request::paramBoolean('TranslateContent') ? '1' : '0';
+            FreshRSS_Context::$user_conf->DebugLogging = Minz_Request::paramBoolean('DebugLogging') ? '1' : '0';
+
+            if (!FreshRSS_Context::$user_conf->save()) {
+                TranslateExtensionService::log('failed to save configuration');
             }
-            
-            FreshRSS_Context::$user_conf->TranslateTitles = $translateTitles;
-            
-            $deeplxApiUrl = Minz_Request::param('DeeplxApiUrl', self::ApiUrl);
-            FreshRSS_Context::$user_conf->DeeplxApiUrl = $deeplxApiUrl;
-
-            $libreApiUrl = Minz_Request::param('LibreApiUrl', 'http://localhost:5000');
-            FreshRSS_Context::$user_conf->LibreApiUrl = $libreApiUrl;
-
-            $libreApiKey = Minz_Request::param('LibreApiKey', '');
-            FreshRSS_Context::$user_conf->LibreApiKey = $libreApiKey;
-
-            $saveResult = FreshRSS_Context::$user_conf->save();
-            error_log("Translate: Config save result: " . ($saveResult ? 'success' : 'failed'));
-            
-            error_log("Translate: Saved config verification: " . 
-                json_encode(FreshRSS_Context::$user_conf->TranslateTitles));
         }
     }
 
@@ -102,10 +87,26 @@ class TranslateExtension extends Minz_Extension {
         if (isset(FreshRSS_Context::$user_conf->LibreApiKey)) {
             unset(FreshRSS_Context::$user_conf->LibreApiKey);
         }
+        if (FreshRSS_Context::$user_conf->hasParam('TranslateContent')) {
+            FreshRSS_Context::$user_conf->TranslateContent = null;
+        }
+        if (FreshRSS_Context::$user_conf->hasParam('DebugLogging')) {
+            FreshRSS_Context::$user_conf->DebugLogging = null;
+        }
         FreshRSS_Context::$user_conf->save();
     }
 
     public function translateEntry($entry) {
+        // A translation problem must never break feed refresh: always hand the entry back.
+        try {
+            return $this->doTranslateEntry($entry);
+        } catch (\Throwable $e) {
+            TranslateExtensionService::log('unexpected ' . get_class($e) . ' in entry hook at ' . basename($e->getFile()) . ':' . $e->getLine() . '; entry left untranslated');
+            return $entry;
+        }
+    }
+
+    private function doTranslateEntry($entry) {
         if (php_sapi_name() == 'cli') {
             if (!FreshRSS_Context::$user_conf) {
                 $usernames = $this->listUsers();
@@ -117,33 +118,33 @@ class TranslateExtension extends Minz_Extension {
             }
         }
         
-        error_log("Translate: processing entry");
         $feedId = $entry->feed()->id();
         $targetLang = FreshRSS_Context::$user_conf->TargetLanguage ?? 'en';
         
         if (isset(FreshRSS_Context::$user_conf->TranslateTitles[$feedId]) && 
             FreshRSS_Context::$user_conf->TranslateTitles[$feedId] == '1') {
             $title = $entry->title();
-            error_log("Original title: " . $title);
             
             $translateController = new TranslateExtensionController();
-            $translatedTitle = $translateController->translate($title, $targetLang);
-            
-            error_log("Translated title: " . ($translatedTitle ?: 'translation failed'));
+            $translatedTitle = $translateController->translate($title, $targetLang, false, $feedId);
             
             if (!empty($translatedTitle)) {
                 $entry->_title($translatedTitle);
             }
         }
         
-        // Also translate content for enabled feeds
+        // Also translate content for enabled feeds, unless the user turned content translation off
         if (isset(FreshRSS_Context::$user_conf->TranslateTitles[$feedId]) && 
-            FreshRSS_Context::$user_conf->TranslateTitles[$feedId] == '1') {
+            FreshRSS_Context::$user_conf->TranslateTitles[$feedId] == '1' &&
+            self::isContentTranslationEnabled()) {
             $content = $entry->content();
-            if (!empty($content)) {
-                error_log("Translating content...");
+            if (trim($content) === '') {
+                // Nothing to translate
+            } elseif (mb_strlen($content, 'UTF-8') > self::MAX_CONTENT_CHARS) {
+                TranslateExtensionService::debug('content too long (' . mb_strlen($content, 'UTF-8') . ' chars), keeping original (feed ' . $feedId . ')');
+            } else {
                 $translateController = new TranslateExtensionController();
-                $translatedContent = $translateController->translate($content, $targetLang);
+                $translatedContent = $translateController->translate($content, $targetLang, true, $feedId);
                 
                 if (!empty($translatedContent)) {
                     $entry->_content($translatedContent);
@@ -152,6 +153,20 @@ class TranslateExtension extends Minz_Extension {
         }
         
         return $entry;
+    }
+
+    /** Posted string (HTML-escaped, trimmed), or $default when the field was not posted at all (as param() did). */
+    private static function postedString(string $key, string $default): string {
+        return Minz_Request::hasParam($key) ? Minz_Request::paramString($key) : $default;
+    }
+
+    /** Content translation is ON unless the user explicitly saved it as off (missing value = ON). */
+    public static function isContentTranslationEnabled(): bool {
+        $conf = FreshRSS_Context::$user_conf;
+        if ($conf === null || !$conf->hasParam('TranslateContent')) {
+            return true;
+        }
+        return (string)$conf->TranslateContent !== '0';
     }
 
     private function listUsers() {

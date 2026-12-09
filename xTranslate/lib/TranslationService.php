@@ -1,10 +1,35 @@
 <?php
 class TranslateExtensionService {
+    /** After this many consecutive failures a service is suspended for the rest of the PHP process. */
+    public const MAX_CONSECUTIVE_FAILURES = 3;
+    /** Total time (seconds) the extension may spend translating per PHP process (one cron run = all users). */
+    public const TIME_BUDGET_SECONDS = 60;
+
+    // Process-level state. One cron run (app/actualize_script.php) refreshes all users in a
+    // single PHP process; in the web UI this lives for one request.
+    /** @var array<string,int> consecutive failures per breaker key */
+    private static $failures = [];
+    /** @var array<string,bool> breaker keys suspended for the rest of the process */
+    private static $suspended = [];
+    /** @var float|null microtime(true) of the first translation request in this process */
+    private static $startedAt = null;
+    /** @var float */
+    private static $timeBudget = self::TIME_BUDGET_SECONDS;
+    /** @var bool */
+    private static $budgetLogged = false;
+
     private $serviceType;
     private $deeplxBaseUrl;
     private $googleBaseUrl;
     private $libreBaseUrl;
     private $libreApiKey;
+
+    /** @var string Short reason why the last translate() call failed ('' after a success). Never contains article text. */
+    public $lastError = '';
+    /** @var int HTTP status of the last request (0 = no HTTP response, e.g. connection refused or timeout). */
+    public $lastStatus = 0;
+    /** @var int cURL error number of the last request (0 = none) */
+    public $lastCurlErrno = 0;
 
     public function __construct($serviceType) {
         $this->serviceType = $serviceType;
@@ -14,93 +39,272 @@ class TranslateExtensionService {
         $this->libreApiKey = FreshRSS_Context::$user_conf->LibreApiKey;
     }
 
-    public function translate($text, $targetLang = 'zh') {
+    /** Always-on log line for failures. Callers must not pass article text, titles or request bodies. */
+    public static function log(string $message): void {
+        error_log('xTranslate: ' . $message);
+    }
+
+    /** DebugLogging user setting, default OFF (a missing value means OFF). */
+    public static function isDebug(): bool {
+        $conf = FreshRSS_Context::$user_conf;
+        return $conf !== null && $conf->hasParam('DebugLogging') && (string)$conf->DebugLogging === '1';
+    }
+
+    /** Log only when DebugLogging is on. Use snippet() for any text you include. */
+    public static function debug(string $message): void {
+        if (self::isDebug()) {
+            self::log('[debug] ' . $message);
+        }
+    }
+
+    /**
+     * Circuit-breaker key: the service plus its endpoint, so one user's broken LibreTranslate/DeepLX
+     * URL does not suspend another user's working one in the same cron run.
+     */
+    public function breakerKey(): string {
+        switch ($this->serviceType) {
+            case 'deeplx':
+                return 'deeplx|' . $this->deeplxBaseUrl;
+            case 'libre':
+                return 'libre|' . rtrim((string)$this->libreBaseUrl, '/');
+            default:
+                return 'google';
+        }
+    }
+
+    /** Service name plus host, for log lines (never the full URL: it may contain a token). */
+    private function breakerLabel(): string {
+        if ($this->serviceType === 'deeplx' || $this->serviceType === 'libre') {
+            $url = $this->serviceType === 'deeplx' ? $this->deeplxBaseUrl : $this->libreBaseUrl;
+            $host = parse_url((string)$url, PHP_URL_HOST);
+            return $this->serviceType . (is_string($host) && $host !== '' ? ' (' . $host . ')' : '');
+        }
+        return 'google';
+    }
+
+    public function isSuspended(): bool {
+        return isset(self::$suspended[$this->breakerKey()]);
+    }
+
+    public function recordSuccess(): void {
+        unset(self::$failures[$this->breakerKey()]);
+    }
+
+    /**
+     * Count a failed translate() call (after retries). HTTP 429/403 suspend at once: they mean
+     * "back off", and continuing makes a block worse. A 2xx response with an empty translation is
+     * not a service failure and is not counted.
+     */
+    public function recordFailure(): void {
+        if (!$this->isServiceFailure()) {
+            return;
+        }
+        $key = $this->breakerKey();
+        if (isset(self::$suspended[$key])) {
+            return;
+        }
+        self::$failures[$key] = (self::$failures[$key] ?? 0) + 1;
+        if ($this->lastStatus === 429 || $this->lastStatus === 403) {
+            $reason = 'HTTP ' . $this->lastStatus;
+        } elseif (self::$failures[$key] >= self::MAX_CONSECUTIVE_FAILURES) {
+            $reason = self::$failures[$key] . ' consecutive failures';
+        } else {
+            return;
+        }
+        self::$suspended[$key] = true;
+        self::log($this->breakerLabel() . ' translation suspended for the rest of this run after ' . $reason . '; keeping original text');
+    }
+
+    /** Failure caused by the service or the network (as opposed to a 2xx with an empty translation). */
+    private function isServiceFailure(): bool {
+        if ($this->lastError === '') {
+            return false;
+        }
+        return $this->lastStatus < 200 || $this->lastStatus >= 300
+            || $this->lastError === 'invalid JSON response'
+            || $this->lastError === 'unexpected response structure';
+    }
+
+    /**
+     * Worth one retry: connection errors other than timeouts, and HTTP 5xx.
+     * Never 429/403 (back off) or other 4xx, and not timeouts (a retry would cost another 10 s).
+     */
+    public function isRetryable(): bool {
+        if ($this->lastStatus === 0) {
+            return $this->lastCurlErrno !== 0 && $this->lastCurlErrno !== CURLE_OPERATION_TIMEDOUT;
+        }
+        return $this->lastStatus >= 500;
+    }
+
+    /** Start the process-wide translation clock (no-op once started). */
+    public static function startClock(): void {
+        if (self::$startedAt === null) {
+            self::$startedAt = microtime(true);
+        }
+    }
+
+    /** True once the process has spent more than its time budget translating; logs once. */
+    public static function budgetExceeded(): bool {
+        if (self::$startedAt === null || microtime(true) - self::$startedAt <= self::$timeBudget) {
+            return false;
+        }
+        if (!self::$budgetLogged) {
+            self::$budgetLogged = true;
+            self::log('translation time budget of ' . self::$timeBudget . ' s exceeded; skipping translations for the rest of this run');
+        }
+        return true;
+    }
+
+    /** Test-only: reset breaker and budget state. */
+    public static function resetState(): void {
+        self::$failures = [];
+        self::$suspended = [];
+        self::$startedAt = null;
+        self::$timeBudget = self::TIME_BUDGET_SECONDS;
+        self::$budgetLogged = false;
+    }
+
+    /** Test-only: use a shorter time budget than TIME_BUDGET_SECONDS. */
+    public static function setTimeBudgetForTesting(float $seconds): void {
+        self::$timeBudget = $seconds;
+    }
+
+    /** One-line, at most $max characters (plus an ellipsis) version of $text for debug logs. */
+    public static function snippet(?string $text, int $max = 200): string {
+        $text = preg_replace('/\s+/u', ' ', (string)$text) ?? (string)$text;
+        if (mb_strlen($text, 'UTF-8') > $max) {
+            return mb_substr($text, 0, $max, 'UTF-8') . '…';
+        }
+        return $text;
+    }
+
+    /**
+     * @param bool $isHtml true for HTML content. Only LibreTranslate has a documented HTML mode
+     *                     (format=html); Google (gtx) and DeepLX receive the text unchanged.
+     * @return string translated text, or '' on failure (reason in $lastError / $lastStatus)
+     */
+    public function translate($text, $targetLang = 'zh', $isHtml = false) {
+        $this->lastError = '';
+        $this->lastStatus = 0;
+        $this->lastCurlErrno = 0;
         switch ($this->serviceType) {
             case 'deeplx':
                 return $this->translateWithDeeplx($text, $targetLang);
             case 'libre':
-                return $this->translateWithLibre($text, $targetLang);
+                return $this->translateWithLibre($text, $targetLang, $isHtml);
             default:
                 return $this->translateWithGoogle($text, $targetLang);
         }
     }
 
-    private function translateWithLibre($text, $targetLang) {
+    /**
+     * Shared HTTP helper for all services (cURL; file_get_contents' http:// wrapper is not
+     * reliably available in every FreshRSS/PHP-FPM context).
+     *
+     * @param string $method 'GET' or 'POST'
+     * @param string[] $headers raw header lines, e.g. 'Content-Type: application/json'
+     * @return array{status:int, body:?string, error:string, errno:int} status 0 + non-empty error on transport failure
+     */
+    public static function httpRequest(string $method, string $url, ?string $body = null, array $headers = []): array {
+        $ch = curl_init($url);
+        if ($ch === false) {
+            return ['status' => 0, 'body' => null, 'error' => 'curl_init failed'];
+        }
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 3,
+            CURLOPT_TIMEOUT => 10,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS => 3,
+            CURLOPT_HTTPHEADER => $headers,
+        ]);
+        if (strtoupper($method) === 'POST') {
+            curl_setopt($ch, CURLOPT_POST, true);
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $body ?? '');
+        }
+        $result = curl_exec($ch);
+        $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $error = $result === false ? curl_error($ch) : '';
+        $errno = $result === false ? curl_errno($ch) : 0;
+        // No curl_close(): a no-op since PHP 8.0 and deprecated in 8.5; the handle is freed when $ch goes out of scope.
+        return [
+            'status' => $status,
+            'body' => is_string($result) ? $result : null,
+            'error' => $error,
+            'errno' => $errno,
+        ];
+    }
+
+    /**
+     * Send a request through httpRequest() and decode the JSON response.
+     * On failure returns null and sets $lastError to a short, text-free reason.
+     *
+     * @param string|null $debugBody request body as it may appear in debug logs (secrets removed)
+     */
+    private function requestJson(string $method, string $url, ?string $body, array $headers, ?string $debugBody = null): ?array {
+        $service = (string)$this->serviceType;
+        self::debug($service . ' request ' . $method . ' ' . self::snippet($url));
+        if ($body !== null) {
+            self::debug($service . ' request body: ' . self::snippet($debugBody ?? $body));
+        }
+
+        $res = self::httpRequest($method, $url, $body, $headers);
+        $this->lastStatus = $res['status'];
+        $this->lastCurlErrno = $res['errno'];
+        self::debug($service . ' response HTTP ' . $res['status'] . ': ' . self::snippet($res['body']));
+
+        if ($res['error'] !== '') {
+            $this->lastError = 'cURL error: ' . $res['error'];
+            return null;
+        }
+        if ($res['status'] < 200 || $res['status'] >= 300) {
+            $this->lastError = 'HTTP ' . $res['status'];
+            return null;
+        }
+        $data = json_decode((string)$res['body'], true);
+        if (!is_array($data)) {
+            $this->lastError = 'invalid JSON response';
+            return null;
+        }
+        return $data;
+    }
+
+    private function translateWithLibre($text, $targetLang, $isHtml = false) {
         if (empty($text)) {
             return '';
         }
 
-        $apiUrl = rtrim($this->libreBaseUrl, '/') . '/translate';
-        
+        $apiUrl = rtrim((string)$this->libreBaseUrl, '/') . '/translate';
+
         $postData = array(
             'q' => $text,
             'source' => 'auto',
             'target' => $targetLang,
-            'format' => 'text'
+            'format' => $isHtml ? 'html' : 'text'
         );
-        
+
         if (!empty($this->libreApiKey)) {
             $postData['api_key'] = $this->libreApiKey;
         }
 
-        $jsonData = json_encode($postData);
-        
-        error_log("LibreTranslate Request URL: " . $apiUrl);
-        error_log("LibreTranslate Request Data: " . $jsonData);
+        $jsonData = (string)json_encode($postData);
+        $debugData = isset($postData['api_key'])
+            ? (string)json_encode(array_merge($postData, ['api_key' => '***']))
+            : $jsonData;
 
-        $options = array(
-            'http' => array(
-                'header' => array(
-                    'Content-Type: application/json',
-                    'Content-Length: ' . strlen($jsonData)
-                ),
-                'method' => 'POST',
-                'content' => $jsonData,
-                'timeout' => 10,
-                'ignore_errors' => true
-            ),
-            'ssl' => array(
-                'verify_peer' => false,
-                'verify_peer_name' => false,
-                'allow_self_signed' => true
-            )
-        );
-
-        $context = stream_context_create($options);
-
-        try {
-            $result = @file_get_contents($apiUrl, false, $context);
-            
-            $responseHeaders = $http_response_header ?? array();
-            $statusLine = $responseHeaders[0] ?? '';
-            error_log("LibreTranslate Response Status: " . $statusLine);
-            
-            if ($result === FALSE) {
-                error_log("LibreTranslate API request failed - No Response");
-                return $text;
-            }
-
-            error_log("LibreTranslate Raw Response: " . $result);
-            
-            $response = json_decode($result, true);
-            if (json_last_error() !== JSON_ERROR_NONE) {
-                error_log("LibreTranslate JSON decode error: " . json_last_error_msg());
-                return $text;
-            }
-
-            if (isset($response['translatedText'])) {
-                return mb_convert_encoding($response['translatedText'], 'UTF-8', 'UTF-8');
-            } else if (isset($response['error'])) {
-                error_log("LibreTranslate API error: " . $response['error']);
-                return $text;
-            } else {
-                error_log("LibreTranslate API unexpected response structure: " . print_r($response, true));
-                return $text;
-            }
-        } catch (Exception $e) {
-            error_log("LibreTranslate exception: " . $e->getMessage());
-            return $text;
+        $response = $this->requestJson('POST', $apiUrl, $jsonData, [
+            'Content-Type: application/json',
+            'Content-Length: ' . strlen($jsonData),
+        ], $debugData);
+        if ($response === null) {
+            return '';
         }
+
+        if (isset($response['translatedText']) && is_string($response['translatedText']) && $response['translatedText'] !== '') {
+            return mb_convert_encoding($response['translatedText'], 'UTF-8', 'UTF-8');
+        }
+        $this->lastError = isset($response['error']) ? 'API error' : 'unexpected response structure';
+        return '';
     }
 
     private function translateWithGoogle($text, $targetLang) {
@@ -116,40 +320,30 @@ class TranslateExtensionService {
 
         $url = $this->googleBaseUrl . '?' . $queryParams;
 
-        $options = [
-            'http' => [
-                'method' => 'GET',
-                'header' => "Content-Type: application/x-www-form-urlencoded\r\n",
-                'timeout' => 3,
-            ],
-        ];
+        $response = $this->requestJson('GET', $url, null, [
+            'Content-Type: application/x-www-form-urlencoded',
+        ]);
+        if ($response === null) {
+            return '';
+        }
 
-        $context = stream_context_create($options);
-
-        try {
-            $result = @file_get_contents($url, false, $context);
-            if ($result === FALSE) {
-                throw new Exception("Failed to get content from Google Translate API.");
+        // $response[0] is a list of segments (roughly one per sentence): [translated, original, ...].
+        // Join all of them; taking only [0][0][0] truncated multi-sentence text to its first segment.
+        if (isset($response[0]) && is_array($response[0])) {
+            foreach ($response[0] as $segment) {
+                if (is_array($segment) && isset($segment[0]) && is_string($segment[0])) {
+                    $translatedText .= $segment[0];
+                }
             }
-
-            $response = json_decode($result, true);
-            if (!empty($response[0][0][0])) {
-                $translatedText = $response[0][0][0];
-            } else {
-                throw new Exception("Google Translate API returned an empty translation.");
-            }
-        } catch (Exception $e) {
-            error_log("Error in translation: " . $e->getMessage());
+        }
+        if ($translatedText === '') {
+            $this->lastError = 'empty translation';
         }
 
         return $translatedText;
     }
 
     private function translateWithDeeplx($text, $targetLang) {
-        $translatedText = '';
-
-        sleep(rand(1, 3));
-
         // Convert language codes to DeepL format
         $deeplTargetLang = strtoupper($targetLang);
         // Special cases for DeepL language codes
@@ -162,39 +356,23 @@ class TranslateExtensionService {
             $deeplTargetLang = $langMap[strtolower($targetLang)];
         }
 
-        $postData = json_encode([
+        $postData = (string)json_encode([
             'text' => $text,
             'source_lang' => 'auto',
             'target_lang' => $deeplTargetLang
         ]);
 
-        $options = [
-            'http' => [
-                'header' => "Content-Type: application/json\r\n",
-                'method' => 'POST',
-                'content' => $postData,
-                'timeout' => 3,
-            ]
-        ];
-
-        $context = stream_context_create($options);
-
-        try {
-            $result = file_get_contents($this->deeplxBaseUrl, false, $context);
-            if ($result === FALSE) {
-                throw new Exception("Failed to get content from DeeplX API.");
-            }
-
-            $response = json_decode($result, true);
-            if (isset($response['data']) && !empty($response['data'])) {
-                $translatedText = $response['data'];
-            } else {
-                throw new Exception("DeeplX API returned an empty translation. Response code: " . $response['code']);
-            }
-        } catch (Exception $e) {
-            error_log("Error in DeeplX translation: " . $e->getMessage());
+        $response = $this->requestJson('POST', (string)$this->deeplxBaseUrl, $postData, [
+            'Content-Type: application/json',
+        ]);
+        if ($response === null) {
+            return '';
         }
 
-        return $translatedText;
+        if (isset($response['data']) && is_string($response['data']) && $response['data'] !== '') {
+            return $response['data'];
+        }
+        $this->lastError = 'empty translation (code ' . (isset($response['code']) ? (string)$response['code'] : 'n/a') . ')';
+        return '';
     }
 }

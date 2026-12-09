@@ -1,48 +1,83 @@
 <?php
 require_once(__DIR__ . '/TranslationService.php');
 class TranslateExtensionController {
-    public function translate($text, $targetLang = 'zh') {
+    /** At most this many retries per translation (so at most 2 requests per text per service). */
+    public const MAX_RETRIES = 1;
+    /** Backoff before the retry, in milliseconds. */
+    public const RETRY_BACKOFF_MS = 500;
+    /**
+     * Google (gtx) takes the text in the GET query string; long content gives a URL Google rejects.
+     * Content above this many characters is not sent to Google (also not as DeepLX fallback).
+     */
+    public const GOOGLE_MAX_CONTENT_CHARS = 5000;
+
+    /**
+     * Translate $text. Never throws: on any failure (service down, suspended, time budget used up,
+     * unexpected error) the original $text is returned.
+     *
+     * @param bool $isHtml true when $text is HTML article content (lets services that support it preserve markup)
+     * @param int|string|null $feedId only used in log lines
+     */
+    public function translate($text, $targetLang = 'zh', $isHtml = false, $feedId = null) {
         if (empty($text)) {
-            error_log("Translate: Empty text provided");
             return '';
         }
-        $serviceType = FreshRSS_Context::$user_conf->TranslateService ?? 'google';
-        $translationService = new TranslateExtensionService($serviceType);
-        $translatedText = '';
-        $attempts = 0;
-        $sleepTime = 1;
-        error_log("Translate: Service: " . $serviceType . ", Text: " . $text);
-        while ($attempts < 2) {
-            try {
-                $translatedText = $translationService->translate($text, $targetLang);
-                if (!empty($translatedText)) {
-                    error_log("Translate: Translation successful: " . $translatedText);
-                    break;
-                }
-                error_log("Translate: Empty translation result on attempt " . ($attempts + 1));
-            } catch (Exception $e) {
-                error_log("Translate: Translation error on attempt " . ($attempts + 1) . " - " . $e->getMessage());
-                $attempts++;
-                sleep($sleepTime);
-                $sleepTime *= 2;
+        $feedSuffix = $feedId !== null ? ' (feed ' . $feedId . ')' : '';
+        try {
+            $serviceType = FreshRSS_Context::$user_conf->TranslateService ?? 'google';
+            TranslateExtensionService::debug($serviceType . ' translating ' . mb_strlen($text, 'UTF-8') . ' chars' . ($isHtml ? ' (html)' : '') . $feedSuffix);
+
+            $translatedText = $this->translateWith($serviceType, $text, $targetLang, $isHtml, $feedSuffix, $serviceType);
+            if ($translatedText === '' && $serviceType == 'deeplx') {
+                TranslateExtensionService::debug('deeplx failed, falling back to google' . $feedSuffix);
+                $translatedText = $this->translateWith('google', $text, $targetLang, $isHtml, $feedSuffix, 'google (deeplx fallback)');
             }
-        }
-        if (empty($translatedText) && $serviceType == 'deeplx') {
-            error_log("Translate: DeeplX failed, falling back to Google Translate");
-            $translationService = new TranslateExtensionService('google');
-            try {
-                $translatedText = $translationService->translate($text, $targetLang);
-                if (!empty($translatedText)) {
-                    error_log("Translate: Google Translate fallback successful: " . $translatedText);
-                }
-            } catch (Exception $e) {
-                error_log("Translate: Google Translate fallback failed - " . $e->getMessage());
+            if ($translatedText === '') {
+                return $text;
             }
-        }
-        if (empty($translatedText)) {
-            error_log("Translate: All translation attempts failed, returning original text");
+            TranslateExtensionService::debug($serviceType . ' translation OK: ' . TranslateExtensionService::snippet($translatedText));
+            return $translatedText;
+        } catch (\Throwable $e) {
+            TranslateExtensionService::log('unexpected ' . get_class($e) . ' in translation' . $feedSuffix);
             return $text;
         }
-        return $translatedText;
+    }
+
+    /**
+     * One service, at most MAX_RETRIES retries, guarded by the circuit breaker and the time budget.
+     * @return string translation, or '' when the service failed or was skipped
+     */
+    private function translateWith(string $serviceType, string $text, string $targetLang, bool $isHtml, string $feedSuffix, string $label): string {
+        $service = new TranslateExtensionService($serviceType);
+        if ($service->isSuspended()) {
+            return '';
+        }
+        if ($serviceType !== 'deeplx' && $serviceType !== 'libre' && $isHtml
+            && mb_strlen($text, 'UTF-8') > self::GOOGLE_MAX_CONTENT_CHARS) {
+            TranslateExtensionService::debug('google: content too long (' . mb_strlen($text, 'UTF-8') . ' chars), keeping original' . $feedSuffix);
+            return '';
+        }
+
+        for ($attempt = 0; $attempt <= self::MAX_RETRIES; $attempt++) {
+            if (TranslateExtensionService::budgetExceeded()) {
+                return '';
+            }
+            TranslateExtensionService::startClock();
+
+            $result = (string)$service->translate($text, $targetLang, $isHtml);
+            if ($result !== '') {
+                $service->recordSuccess();
+                return $result;
+            }
+
+            TranslateExtensionService::log($label . ' ' . $service->lastError . $feedSuffix);
+            if ($attempt >= self::MAX_RETRIES || !$service->isRetryable()) {
+                break;
+            }
+            usleep(self::RETRY_BACKOFF_MS * 1000);
+        }
+
+        $service->recordFailure();
+        return '';
     }
 }
