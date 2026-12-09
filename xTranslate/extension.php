@@ -61,6 +61,8 @@ class TranslateExtension extends Minz_Extension {
             // Unchecked checkboxes are not posted, so store an explicit '0'.
             FreshRSS_Context::$user_conf->TranslateContent = Minz_Request::paramBoolean('TranslateContent') ? '1' : '0';
             FreshRSS_Context::$user_conf->DebugLogging = Minz_Request::paramBoolean('DebugLogging') ? '1' : '0';
+            FreshRSS_Context::$user_conf->TranslationTimeBudget = TranslateExtensionService::normalizeTimeBudget(
+                Minz_Request::paramInt('TranslationTimeBudget'));
 
             if (!FreshRSS_Context::$user_conf->save()) {
                 TranslateExtensionService::log('failed to save configuration');
@@ -92,6 +94,9 @@ class TranslateExtension extends Minz_Extension {
         }
         if (FreshRSS_Context::$user_conf->hasParam('DebugLogging')) {
             FreshRSS_Context::$user_conf->DebugLogging = null;
+        }
+        if (FreshRSS_Context::$user_conf->hasParam('TranslationTimeBudget')) {
+            FreshRSS_Context::$user_conf->TranslationTimeBudget = null;
         }
         FreshRSS_Context::$user_conf->save();
     }

@@ -50,6 +50,11 @@ Choose from three translation providers:
   left untranslated. With LibreTranslate, content is sent as HTML (`format: html`) so markup is kept.
   Google Translate only gets content up to 5,000 characters (it takes the text in the URL);
   longer articles keep their original body, titles are still translated.
+- **Time budget per refresh**: How long (in seconds, default 60, max. 900) the extension may spend
+  waiting for the translation service during one feed refresh. Only time spent on translation
+  requests counts, not the time FreshRSS needs to fetch feeds. The cron job refreshes all users in
+  one run; each user gets their own budget. When the budget is used up, the remaining articles
+  keep their original text (they are not translated later).
 - **Debug logging**: Off by default. Failures are always logged as one short line starting with
   `xTranslate:`. When on, request URLs, HTTP status and short (max. 200 characters)
   request/response snippets are logged too; these can contain article text.
@@ -68,8 +73,9 @@ Choose from three translation providers:
 
 - If a translation service fails 3 times in a row (or answers HTTP 429/403), it is not called
   again for the rest of that feed refresh, and articles keep their original title and content.
-  Translation is also limited to 60 seconds per refresh run, so a slow or blocked service can
-  no longer stop feeds from being refreshed. Articles skipped this way are not translated later.
+  Translation time is also limited per user per refresh (see "Time budget per refresh"), so a
+  slow or blocked service can no longer stop feeds from being refreshed. A request that has
+  already started can run past the budget by at most its own timeout.
 
 ## Development
 

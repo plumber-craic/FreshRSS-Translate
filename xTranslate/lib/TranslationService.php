@@ -2,8 +2,10 @@
 class TranslateExtensionService {
     /** After this many consecutive failures a service is suspended for the rest of the PHP process. */
     public const MAX_CONSECUTIVE_FAILURES = 3;
-    /** Total time (seconds) the extension may spend translating per PHP process (one cron run = all users). */
+    /** Default translation time budget per user per refresh run, in seconds (user setting TranslationTimeBudget). */
     public const TIME_BUDGET_SECONDS = 60;
+    /** Upper limit for the TranslationTimeBudget setting (seconds). */
+    public const MAX_TIME_BUDGET_SECONDS = 900;
 
     // Process-level state. One cron run (app/actualize_script.php) refreshes all users in a
     // single PHP process; in the web UI this lives for one request.
@@ -11,12 +13,16 @@ class TranslateExtensionService {
     private static $failures = [];
     /** @var array<string,bool> breaker keys suspended for the rest of the process */
     private static $suspended = [];
-    /** @var float|null microtime(true) of the first translation request in this process */
-    private static $startedAt = null;
-    /** @var float */
-    private static $timeBudget = self::TIME_BUDGET_SECONDS;
+
+    // Per-user state: reset when the active FreshRSS user changes (see syncUser()).
+    /** @var string|null user the budget below belongs to (null = none yet) */
+    private static $budgetUser = null;
+    /** @var float seconds spent in translation requests (incl. retries and backoff) for $budgetUser */
+    private static $spent = 0.0;
     /** @var bool */
     private static $budgetLogged = false;
+    /** @var float|null test-only override of the user setting */
+    private static $timeBudgetOverride = null;
 
     private $serviceType;
     private $deeplxBaseUrl;
@@ -136,37 +142,98 @@ class TranslateExtensionService {
         return $this->lastStatus >= 500;
     }
 
-    /** Start the process-wide translation clock (no-op once started). */
-    public static function startClock(): void {
-        if (self::$startedAt === null) {
-            self::$startedAt = microtime(true);
+    /**
+     * Name of the active FreshRSS user ('' when unknown). The cron script switches users with
+     * FreshRSS_Context::initUser(), which calls Minz_User::change(); in the web UI it is the logged-in user.
+     */
+    public static function currentUser(): string {
+        if (class_exists('Minz_User', false)) {
+            return (string)(Minz_User::name() ?? '');
         }
+        return '';
     }
 
-    /** True once the process has spent more than its time budget translating; logs once. */
+    /**
+     * Start a fresh budget when the active user changed since the last call. app/actualize_script.php
+     * refreshes all users one after the other in one PHP process (static state survives the switch,
+     * extensions are re-initialised per user), so without this the first user used up everyone's budget.
+     */
+    public static function syncUser(): void {
+        $user = self::currentUser();
+        if (self::$budgetUser === $user) {
+            return;
+        }
+        self::$budgetUser = $user;
+        self::$spent = 0.0;
+        self::$budgetLogged = false;
+    }
+
+    /** The active user's time budget in seconds: setting TranslationTimeBudget, default TIME_BUDGET_SECONDS. */
+    public static function timeBudget(): float {
+        if (self::$timeBudgetOverride !== null) {
+            return self::$timeBudgetOverride;
+        }
+        $conf = FreshRSS_Context::$user_conf;
+        $value = ($conf !== null && $conf->hasParam('TranslationTimeBudget')) ? $conf->TranslationTimeBudget : null;
+        return (float)self::normalizeTimeBudget($value);
+    }
+
+    /** Whole seconds between 1 and MAX_TIME_BUDGET_SECONDS; anything else (missing, 0, text) gives the default. */
+    public static function normalizeTimeBudget($value): int {
+        $seconds = is_numeric($value) ? (int)$value : 0;
+        if ($seconds < 1) {
+            return self::TIME_BUDGET_SECONDS;
+        }
+        return min($seconds, self::MAX_TIME_BUDGET_SECONDS);
+    }
+
+    /** Add time spent on translation (requests, retries, backoff) to the active user's budget. */
+    public static function addSpent(float $seconds): void {
+        self::syncUser();
+        self::$spent += max(0.0, $seconds);
+    }
+
+    /** Seconds the active user has spent translating in this run. */
+    public static function spent(): float {
+        self::syncUser();
+        return self::$spent;
+    }
+
+    /**
+     * True once the active user has spent their time budget on translation requests in this run; logs once per user.
+     * Only time inside translation requests counts, not the time FreshRSS spends fetching feeds.
+     */
     public static function budgetExceeded(): bool {
-        if (self::$startedAt === null || microtime(true) - self::$startedAt <= self::$timeBudget) {
+        $budget = self::timeBudget();
+        if (self::spent() < $budget) {
             return false;
         }
         if (!self::$budgetLogged) {
             self::$budgetLogged = true;
-            self::log('translation time budget of ' . self::$timeBudget . ' s exceeded; skipping translations for the rest of this run');
+            $user = self::$budgetUser !== '' && self::$budgetUser !== null ? ' for ' . self::$budgetUser : '';
+            self::log('translation time budget of ' . self::formatSeconds($budget) . ' s used up' . $user
+                . '; skipping translations for the rest of this refresh');
         }
         return true;
+    }
+
+    private static function formatSeconds(float $seconds): string {
+        return rtrim(rtrim(number_format($seconds, 1, '.', ''), '0'), '.');
     }
 
     /** Test-only: reset breaker and budget state. */
     public static function resetState(): void {
         self::$failures = [];
         self::$suspended = [];
-        self::$startedAt = null;
-        self::$timeBudget = self::TIME_BUDGET_SECONDS;
+        self::$budgetUser = null;
+        self::$spent = 0.0;
         self::$budgetLogged = false;
+        self::$timeBudgetOverride = null;
     }
 
-    /** Test-only: use a shorter time budget than TIME_BUDGET_SECONDS. */
-    public static function setTimeBudgetForTesting(float $seconds): void {
-        self::$timeBudget = $seconds;
+    /** Test-only: use this budget instead of the user setting (null = use the setting again). */
+    public static function setTimeBudgetForTesting(?float $seconds): void {
+        self::$timeBudgetOverride = $seconds;
     }
 
     /** One-line, at most $max characters (plus an ellipsis) version of $text for debug logs. */
@@ -208,7 +275,7 @@ class TranslateExtensionService {
     public static function httpRequest(string $method, string $url, ?string $body = null, array $headers = []): array {
         $ch = curl_init($url);
         if ($ch === false) {
-            return ['status' => 0, 'body' => null, 'error' => 'curl_init failed'];
+            return ['status' => 0, 'body' => null, 'error' => 'curl_init failed', 'errno' => 0];
         }
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,

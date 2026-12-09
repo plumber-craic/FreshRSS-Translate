@@ -1,6 +1,6 @@
 <?php
 /**
- * CLI test for the HTTP helper, circuit breaker and time budget. Not loaded by the extension.
+ * CLI test for the HTTP helper, circuit breaker and per-user time budget. Not loaded by the extension.
  * Usage: php tests/run.php   (starts its own `php -S` mock server; takes ~25 s because of the timeout test)
  */
 declare(strict_types=1);
@@ -17,6 +17,11 @@ class StubUserConf {
     public function save(): bool { return true; }
 }
 class FreshRSS_Context { public static ?StubUserConf $user_conf = null; }
+/** Like Minz_User: the cron script calls Minz_User::change() (via FreshRSS_Context::initUser()) per user. */
+class Minz_User {
+    public static ?string $current = 'alice';
+    public static function name(): ?string { return self::$current; }
+}
 abstract class Minz_Extension {
     protected function registerHook(string $name, $fn): void {}
 }
@@ -182,8 +187,36 @@ $out = [];
 for ($i = 1; $i <= 5; $i++) { $out[] = $c->translate("T$i", 'nl', false, 20); }
 check('translations stop once 1 s budget is used up', $out === ['NL: T1', 'NL: T2', 'T3', 'T4', 'T5'], json_encode($out));
 check('no requests after budget exceeded', hits() === 2, 'requests: ' . hits());
-check('budget exceeded logged once', countLog('time budget of 1 s exceeded') === 1);
+check('budget used up logged once, with user name', countLog('time budget of 1 s used up for alice') === 1, logLines()[0] ?? '');
 check('TIME_BUDGET_SECONDS default is 60', TranslateExtensionService::TIME_BUDGET_SECONDS === 60);
+
+// The cron script refreshes all users in one process: a new user gets a fresh budget.
+resetHits();
+Minz_User::$current = 'bob';
+$out = [];
+for ($i = 1; $i <= 3; $i++) { $out[] = $c->translate("T$i", 'nl', false, 20); }
+check('user switch: next user gets a fresh budget', $out === ['NL: T1', 'NL: T2', 'T3'] && hits() === 2, json_encode($out));
+check('user switch: budget logged again for the new user', countLog('time budget of 1 s used up for bob') === 1);
+Minz_User::$current = 'alice';
+
+fresh();
+useLibre("$base/err500");
+for ($i = 1; $i <= 3; $i++) { $c->translate("T$i", 'nl', false, 20); }
+Minz_User::$current = 'bob';
+resetHits();
+$c->translate('T4', 'nl', false, 20);
+check('user switch: circuit breaker stays per process', hits() === 0 && countLog('suspended') === 1, 'requests: ' . hits());
+Minz_User::$current = 'alice';
+
+fresh();
+useLibre("$base/delay", ['TranslationTimeBudget' => '1']);
+$out = [];
+for ($i = 1; $i <= 4; $i++) { $out[] = $c->translate("T$i", 'nl', false, 20); }
+check('setting TranslationTimeBudget=1 is used', $out === ['NL: T1', 'NL: T2', 'T3', 'T4'], json_encode($out));
+check('TranslationTimeBudget: missing/0/text -> 60, capped at 900',
+    TranslateExtensionService::normalizeTimeBudget(null) === 60 && TranslateExtensionService::normalizeTimeBudget(0) === 60
+    && TranslateExtensionService::normalizeTimeBudget('abc') === 60 && TranslateExtensionService::normalizeTimeBudget('120') === 120
+    && TranslateExtensionService::normalizeTimeBudget(5000) === 900);
 
 // =====================================================================
 echo "\n5. Entry hook never throws, content setting\n";

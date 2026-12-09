@@ -44,7 +44,7 @@ class TranslateExtensionController {
     }
 
     /**
-     * One service, at most MAX_RETRIES retries, guarded by the circuit breaker and the time budget.
+     * One service, at most MAX_RETRIES retries, guarded by the circuit breaker and the user's time budget.
      * @return string translation, or '' when the service failed or was skipped
      */
     private function translateWith(string $serviceType, string $text, string $targetLang, bool $isHtml, string $feedSuffix, string $label): string {
@@ -62,9 +62,13 @@ class TranslateExtensionController {
             if (TranslateExtensionService::budgetExceeded()) {
                 return '';
             }
-            TranslateExtensionService::startClock();
 
-            $result = (string)$service->translate($text, $targetLang, $isHtml);
+            $startedAt = microtime(true);
+            try {
+                $result = (string)$service->translate($text, $targetLang, $isHtml);
+            } finally {
+                TranslateExtensionService::addSpent(microtime(true) - $startedAt);
+            }
             if ($result !== '') {
                 $service->recordSuccess();
                 return $result;
@@ -75,6 +79,7 @@ class TranslateExtensionController {
                 break;
             }
             usleep(self::RETRY_BACKOFF_MS * 1000);
+            TranslateExtensionService::addSpent(self::RETRY_BACKOFF_MS / 1000);
         }
 
         $service->recordFailure();

@@ -57,6 +57,17 @@
     </div>
 
     <div class="form-group">
+        <label class="group-name" for="translation-time-budget">Time budget per refresh (seconds):</label>
+        <div class="group-controls">
+            <input id="translation-time-budget" name="TranslationTimeBudget" type="number" min="1" max="<?php echo TranslateExtensionService::MAX_TIME_BUDGET_SECONDS; ?>" step="1"
+                value="<?php echo (int)TranslateExtensionService::timeBudget(); ?>">
+            <p class="help">Maximum time spent waiting for the translation service per feed refresh (one cron run counts
+                separately for each user). When it is used up, the remaining articles keep their original text.
+                Default <?php echo TranslateExtensionService::TIME_BUDGET_SECONDS; ?>, maximum <?php echo TranslateExtensionService::MAX_TIME_BUDGET_SECONDS; ?>.</p>
+        </div>
+    </div>
+
+    <div class="form-group">
         <label class="group-name" for="debug-logging">Debug logging:</label>
         <div class="group-controls">
             <label class="checkbox" for="debug-logging">
