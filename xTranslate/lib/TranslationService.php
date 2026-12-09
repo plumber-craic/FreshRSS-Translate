@@ -1,5 +1,23 @@
 <?php
 class TranslateExtensionService {
+    /** After this many consecutive failures a service is suspended for the rest of the PHP process. */
+    public const MAX_CONSECUTIVE_FAILURES = 3;
+    /** Total time (seconds) the extension may spend translating per PHP process (one cron run = all users). */
+    public const TIME_BUDGET_SECONDS = 60;
+
+    // Process-level state. One cron run (app/actualize_script.php) refreshes all users in a
+    // single PHP process; in the web UI this lives for one request.
+    /** @var array<string,int> consecutive failures per breaker key */
+    private static $failures = [];
+    /** @var array<string,bool> breaker keys suspended for the rest of the process */
+    private static $suspended = [];
+    /** @var float|null microtime(true) of the first translation request in this process */
+    private static $startedAt = null;
+    /** @var float */
+    private static $timeBudget = self::TIME_BUDGET_SECONDS;
+    /** @var bool */
+    private static $budgetLogged = false;
+
     private $serviceType;
     private $deeplxBaseUrl;
     private $googleBaseUrl;
@@ -10,6 +28,8 @@ class TranslateExtensionService {
     public $lastError = '';
     /** @var int HTTP status of the last request (0 = no HTTP response, e.g. connection refused or timeout). */
     public $lastStatus = 0;
+    /** @var int cURL error number of the last request (0 = none) */
+    public $lastCurlErrno = 0;
 
     public function __construct($serviceType) {
         $this->serviceType = $serviceType;
@@ -37,6 +57,118 @@ class TranslateExtensionService {
         }
     }
 
+    /**
+     * Circuit-breaker key: the service plus its endpoint, so one user's broken LibreTranslate/DeepLX
+     * URL does not suspend another user's working one in the same cron run.
+     */
+    public function breakerKey(): string {
+        switch ($this->serviceType) {
+            case 'deeplx':
+                return 'deeplx|' . $this->deeplxBaseUrl;
+            case 'libre':
+                return 'libre|' . rtrim((string)$this->libreBaseUrl, '/');
+            default:
+                return 'google';
+        }
+    }
+
+    /** Service name plus host, for log lines (never the full URL: it may contain a token). */
+    private function breakerLabel(): string {
+        if ($this->serviceType === 'deeplx' || $this->serviceType === 'libre') {
+            $url = $this->serviceType === 'deeplx' ? $this->deeplxBaseUrl : $this->libreBaseUrl;
+            $host = parse_url((string)$url, PHP_URL_HOST);
+            return $this->serviceType . (is_string($host) && $host !== '' ? ' (' . $host . ')' : '');
+        }
+        return 'google';
+    }
+
+    public function isSuspended(): bool {
+        return isset(self::$suspended[$this->breakerKey()]);
+    }
+
+    public function recordSuccess(): void {
+        unset(self::$failures[$this->breakerKey()]);
+    }
+
+    /**
+     * Count a failed translate() call (after retries). HTTP 429/403 suspend at once: they mean
+     * "back off", and continuing makes a block worse. A 2xx response with an empty translation is
+     * not a service failure and is not counted.
+     */
+    public function recordFailure(): void {
+        if (!$this->isServiceFailure()) {
+            return;
+        }
+        $key = $this->breakerKey();
+        if (isset(self::$suspended[$key])) {
+            return;
+        }
+        self::$failures[$key] = (self::$failures[$key] ?? 0) + 1;
+        if ($this->lastStatus === 429 || $this->lastStatus === 403) {
+            $reason = 'HTTP ' . $this->lastStatus;
+        } elseif (self::$failures[$key] >= self::MAX_CONSECUTIVE_FAILURES) {
+            $reason = self::$failures[$key] . ' consecutive failures';
+        } else {
+            return;
+        }
+        self::$suspended[$key] = true;
+        self::log($this->breakerLabel() . ' translation suspended for the rest of this run after ' . $reason . '; keeping original text');
+    }
+
+    /** Failure caused by the service or the network (as opposed to a 2xx with an empty translation). */
+    private function isServiceFailure(): bool {
+        if ($this->lastError === '') {
+            return false;
+        }
+        return $this->lastStatus < 200 || $this->lastStatus >= 300
+            || $this->lastError === 'invalid JSON response'
+            || $this->lastError === 'unexpected response structure';
+    }
+
+    /**
+     * Worth one retry: connection errors other than timeouts, and HTTP 5xx.
+     * Never 429/403 (back off) or other 4xx, and not timeouts (a retry would cost another 10 s).
+     */
+    public function isRetryable(): bool {
+        if ($this->lastStatus === 0) {
+            return $this->lastCurlErrno !== 0 && $this->lastCurlErrno !== CURLE_OPERATION_TIMEDOUT;
+        }
+        return $this->lastStatus >= 500;
+    }
+
+    /** Start the process-wide translation clock (no-op once started). */
+    public static function startClock(): void {
+        if (self::$startedAt === null) {
+            self::$startedAt = microtime(true);
+        }
+    }
+
+    /** True once the process has spent more than its time budget translating; logs once. */
+    public static function budgetExceeded(): bool {
+        if (self::$startedAt === null || microtime(true) - self::$startedAt <= self::$timeBudget) {
+            return false;
+        }
+        if (!self::$budgetLogged) {
+            self::$budgetLogged = true;
+            self::log('translation time budget of ' . self::$timeBudget . ' s exceeded; skipping translations for the rest of this run');
+        }
+        return true;
+    }
+
+    /** Test-only: reset breaker and budget state. */
+    public static function resetState(): void {
+        self::$failures = [];
+        self::$suspended = [];
+        self::$startedAt = null;
+        self::$timeBudget = self::TIME_BUDGET_SECONDS;
+        self::$budgetLogged = false;
+    }
+
+    /** Test-only: use a shorter time budget than TIME_BUDGET_SECONDS. */
+    public static function setTimeBudgetForTesting(float $seconds): void {
+        self::$timeBudget = $seconds;
+    }
+
     /** One-line, at most $max characters (plus an ellipsis) version of $text for debug logs. */
     public static function snippet(?string $text, int $max = 200): string {
         $text = preg_replace('/\s+/u', ' ', (string)$text) ?? (string)$text;
@@ -54,6 +186,7 @@ class TranslateExtensionService {
     public function translate($text, $targetLang = 'zh', $isHtml = false) {
         $this->lastError = '';
         $this->lastStatus = 0;
+        $this->lastCurlErrno = 0;
         switch ($this->serviceType) {
             case 'deeplx':
                 return $this->translateWithDeeplx($text, $targetLang);
@@ -70,7 +203,7 @@ class TranslateExtensionService {
      *
      * @param string $method 'GET' or 'POST'
      * @param string[] $headers raw header lines, e.g. 'Content-Type: application/json'
-     * @return array{status:int, body:?string, error:string} status 0 + non-empty error on transport failure
+     * @return array{status:int, body:?string, error:string, errno:int} status 0 + non-empty error on transport failure
      */
     public static function httpRequest(string $method, string $url, ?string $body = null, array $headers = []): array {
         $ch = curl_init($url);
@@ -92,11 +225,13 @@ class TranslateExtensionService {
         $result = curl_exec($ch);
         $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         $error = $result === false ? curl_error($ch) : '';
+        $errno = $result === false ? curl_errno($ch) : 0;
         // No curl_close(): a no-op since PHP 8.0 and deprecated in 8.5; the handle is freed when $ch goes out of scope.
         return [
             'status' => $status,
             'body' => is_string($result) ? $result : null,
             'error' => $error,
+            'errno' => $errno,
         ];
     }
 
@@ -115,6 +250,7 @@ class TranslateExtensionService {
 
         $res = self::httpRequest($method, $url, $body, $headers);
         $this->lastStatus = $res['status'];
+        $this->lastCurlErrno = $res['errno'];
         self::debug($service . ' response HTTP ' . $res['status'] . ': ' . self::snippet($res['body']));
 
         if ($res['error'] !== '') {
@@ -208,8 +344,6 @@ class TranslateExtensionService {
     }
 
     private function translateWithDeeplx($text, $targetLang) {
-        sleep(rand(1, 3));
-
         // Convert language codes to DeepL format
         $deeplTargetLang = strtoupper($targetLang);
         // Special cases for DeepL language codes

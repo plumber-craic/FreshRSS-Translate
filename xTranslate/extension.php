@@ -110,6 +110,16 @@ class TranslateExtension extends Minz_Extension {
     }
 
     public function translateEntry($entry) {
+        // A translation problem must never break feed refresh: always hand the entry back.
+        try {
+            return $this->doTranslateEntry($entry);
+        } catch (\Throwable $e) {
+            TranslateExtensionService::log('unexpected ' . get_class($e) . ' in entry hook at ' . basename($e->getFile()) . ':' . $e->getLine() . '; entry left untranslated');
+            return $entry;
+        }
+    }
+
+    private function doTranslateEntry($entry) {
         if (php_sapi_name() == 'cli') {
             if (!FreshRSS_Context::$user_conf) {
                 $usernames = $this->listUsers();
