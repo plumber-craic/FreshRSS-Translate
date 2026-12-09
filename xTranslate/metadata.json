@@ -1,6 +1,6 @@
 {
     "name": "Translate",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Translate article titles and content of the specified feeds.",
     "author": "plumber-craic (forked from jacob2826); fork maintained by static-viewing",
     "website": "https://github.com/static-viewing/FreshRSS-Translate",

@@ -90,6 +90,15 @@ a local `php -S` mock server (takes about a minute). The tests are not loaded by
 
 ## Changelog
 
+### 0.2.0 (fork)
+- Time budget per user instead of per process (the cron job refreshes all users in one process),
+  counting only time spent on translation requests. New setting "Time budget per refresh" (default 60 s).
+- Article content only uses the first half of the budget; the rest is reserved for titles.
+- Content is not translated when LibreTranslate or Google detects the title is already in the target language.
+- Timeouts: 10 s for titles, 30 s for content. A timeout on the first request of a run is retried
+  once (LibreTranslate loads models on first use).
+- One summary line per user per refresh in the log.
+
 ### 0.1.0 (fork)
 - Use cURL instead of `file_get_contents()` for all requests (the `http://` stream wrapper was
   not available in some PHP-FPM setups). TLS certificates are now verified for LibreTranslate too.
