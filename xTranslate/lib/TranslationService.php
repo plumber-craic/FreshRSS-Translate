@@ -36,6 +36,10 @@ class TranslateExtensionService {
     private static $budgetLogged = false;
     /** @var bool */
     private static $contentBudgetLogged = false;
+    /** @var array<string,int> per-user counters for the run summary, see count() */
+    private static $stats = [];
+    /** @var bool shutdown fallback for the summary registered */
+    private static $shutdownRegistered = false;
     /** @var float|null test-only override of the user setting */
     private static $timeBudgetOverride = null;
 
@@ -213,6 +217,10 @@ class TranslateExtensionService {
         if (self::$budgetUser === $user) {
             return;
         }
+        // Fallback: the previous user's summary was not logged yet (no feeds_after_actualize hook)
+        if (!empty(self::$stats)) {
+            self::logSummary();
+        }
         self::$budgetUser = $user;
         self::$spent = 0.0;
         self::$budgetLogged = false;
@@ -288,6 +296,63 @@ class TranslateExtensionService {
         return rtrim(rtrim(number_format($seconds, 1, '.', ''), '0'), '.');
     }
 
+    /**
+     * Count one result for the active user's run summary. Keys: title_translated, body_translated,
+     * body_same_language, budget, suspended, too_long, failed.
+     */
+    public static function count(string $key): void {
+        self::syncUser();
+        self::$stats[$key] = (self::$stats[$key] ?? 0) + 1;
+        if (!self::$shutdownRegistered) {
+            self::$shutdownRegistered = true;
+            // Fallback for refreshes that do not end with feeds_after_actualize (e.g. the web UI's
+            // per-feed requests, which commit later in a separate request).
+            register_shutdown_function(static function (): void {
+                try {
+                    self::flushSummary(false);
+                } catch (\Throwable $e) {
+                    // never let logging break shutdown
+                }
+            });
+        }
+    }
+
+    /**
+     * Log the active user's summary line and reset the counters. With $evenIfEmpty false, nothing is
+     * logged when nothing was counted (used in the web UI and by the shutdown fallback).
+     */
+    public static function flushSummary(bool $evenIfEmpty): void {
+        self::syncUser();
+        if (empty(self::$stats) && !$evenIfEmpty) {
+            return;
+        }
+        self::logSummary();
+    }
+
+    /** @return string e.g. "41 titles and 12 bodies translated, 4 bodies skipped (same language), 0 skipped (budget), 1 failed" */
+    public static function summaryText(): string {
+        $n = static function (string $key): int {
+            return self::$stats[$key] ?? 0;
+        };
+        $text = $n('title_translated') . ' titles and ' . $n('body_translated') . ' bodies translated, '
+            . $n('body_same_language') . ' bodies skipped (same language), '
+            . $n('budget') . ' skipped (budget), ' . $n('failed') . ' failed';
+        // Rare cases only when they happened, to keep the line short
+        if ($n('suspended') > 0) {
+            $text .= ', ' . $n('suspended') . ' skipped (service suspended)';
+        }
+        if ($n('too_long') > 0) {
+            $text .= ', ' . $n('too_long') . ' bodies skipped (too long)';
+        }
+        return $text;
+    }
+
+    private static function logSummary(): void {
+        $user = self::$budgetUser !== null && self::$budgetUser !== '' ? self::$budgetUser : 'unknown user';
+        self::log($user . ': ' . self::summaryText());
+        self::$stats = [];
+    }
+
     /** Test-only: reset breaker and budget state. */
     public static function resetState(): void {
         self::$failures = [];
@@ -299,6 +364,7 @@ class TranslateExtensionService {
         self::$budgetLogged = false;
         self::$contentBudgetLogged = false;
         self::$timeBudgetOverride = null;
+        self::$stats = [];
     }
 
     /** Test-only: use this budget instead of the user setting (null = use the setting again). */

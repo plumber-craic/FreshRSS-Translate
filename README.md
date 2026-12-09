@@ -59,7 +59,8 @@ Choose from three translation providers:
   half of the budget; the second half is reserved for titles, which are much quicker. When the
   budget is used up, the remaining articles keep their original text (they are not translated later).
 - **Debug logging**: Off by default. Failures are always logged as one short line starting with
-  `xTranslate:`. When on, request URLs, HTTP status and short (max. 200 characters)
+  `xTranslate:`, and every refresh ends with one summary line per user, for example
+  `xTranslate: luuk: 41 titles and 12 bodies translated, 4 bodies skipped (same language), 0 skipped (budget), 1 failed`. When on, request URLs, HTTP status and short (max. 200 characters)
   request/response snippets are logged too; these can contain article text.
 
 ## Notes

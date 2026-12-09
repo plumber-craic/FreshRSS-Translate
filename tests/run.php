@@ -326,5 +326,50 @@ $out = $c->translate($long, 'nl', true, 20);
 check('google: content over 5,000 chars not sent, original kept', $out === $long
     && countLog('google: content too long') === 1 && countLog('google request') === 0 && microtime(true) - $t0 < 1);
 
+// =====================================================================
+echo "\n6. Run summary (one line per user)\n";
+fresh();
+Minz_User::$current = 'luuk';
+useLibre("$base/ok");
+TranslateExtensionService::setTimeBudgetForTesting(1.5);
+$ext->translateEntry(new StubEntry(20, 'One', '<p>A</p>'));        // title + body
+$ext->translateEntry(new StubEntry(20, 'Two', '<p>B</p>'));        // title + body
+$ext->translateEntry(new StubEntry(20, 'Three', ''));              // title only, empty body not counted
+$ext->translateEntry(new StubEntry(20, 'Four', '<p>' . str_repeat('x', TranslateExtension::MAX_CONTENT_CHARS) . '</p>'));  // body too long
+FreshRSS_Context::$user_conf->LibreApiUrl = "$base/samelang";
+$ext->translateEntry(new StubEntry(20, 'Vijf', '<p>Tekst</p>'));   // body skipped: same language
+FreshRSS_Context::$user_conf->LibreApiUrl = "$base/delay";       // 0.6 s each: 1.2 s > 0.75 s content reserve
+$ext->translateEntry(new StubEntry(20, 'Six', '<p>C</p>'));        // title + body (spent 1.2 s)
+$ext->translateEntry(new StubEntry(20, 'Seven', '<p>D</p>'));      // title (spent 1.8 s), body: budget
+$ext->translateEntry(new StubEntry(20, 'Eight', '<p>E</p>'));      // title: budget, body: budget
+FreshRSS_Context::$user_conf->LibreApiUrl = "$base/err429";
+TranslateExtensionService::setTimeBudgetForTesting(60.0);
+$ext->translateEntry(new StubEntry(20, 'Nine', '<p>F</p>'));       // title failed (429, suspends), body: suspended
+resetLog();
+$ext->logRunSummary([], 0);
+$expected = 'xTranslate: luuk: 7 titles and 3 bodies translated, 1 bodies skipped (same language), 3 skipped (budget), 1 failed'
+    . ', 1 skipped (service suspended), 1 bodies skipped (too long)';
+check('summary line counts every outcome', logLines() === [$expected], logLines()[0] ?? '(none)');
+echo "     " . (logLines()[0] ?? '') . "\n";
+resetLog();
+$ext->logRunSummary([], 0);
+check('CLI: summary logged even when nothing was translated', logLines() === ['xTranslate: luuk: 0 titles and 0 bodies translated, 0 bodies skipped (same language), 0 skipped (budget), 0 failed'],
+    logLines()[0] ?? '(none)');
+
+// Cron: user switch without the hook in between flushes the previous user's summary first
+fresh();
+useLibre("$base/ok");
+Minz_User::$current = 'luuk';
+$ext->translateEntry(new StubEntry(20, 'One', ''));
+Minz_User::$current = 'pbooknotes';
+$ext->translateEntry(new StubEntry(20, 'Two', ''));
+$ext->translateEntry(new StubEntry(20, 'Three', ''));
+$ext->logRunSummary([], 0);
+check('user switch: each user gets their own line', logLines() === [
+    'xTranslate: luuk: 1 titles and 0 bodies translated, 0 bodies skipped (same language), 0 skipped (budget), 0 failed',
+    'xTranslate: pbooknotes: 2 titles and 0 bodies translated, 0 bodies skipped (same language), 0 skipped (budget), 0 failed',
+], json_encode(logLines()));
+Minz_User::$current = 'alice';
+
 echo "\n" . ($failed === 0 ? "ALL TESTS PASSED" : "$failed TEST(S) FAILED") . "\n";
 exit($failed === 0 ? 0 : 1);

@@ -22,6 +22,8 @@ class TranslateExtension extends Minz_Extension {
         
         $this->registerHook('feed_before_insert', array($this, 'addTranslationOption'));
         $this->registerHook('entry_before_insert', array($this, 'translateEntry'));
+        // Fires once at the end of a user's refresh: in cron after each user, in the web UI in the final commit request
+        $this->registerHook('feeds_after_actualize', array($this, 'logRunSummary'));
 
         if (is_null(FreshRSS_Context::$user_conf->TranslateService)) {
             FreshRSS_Context::$user_conf->TranslateService = 'google';
@@ -133,6 +135,7 @@ class TranslateExtension extends Minz_Extension {
 
         $translateController = new TranslateExtensionController();
         $translatedTitle = $translateController->translate($entry->title(), $targetLang, false, $feedId);
+        self::countOutcome($translateController->lastOutcome, 'title');
         if (!empty($translatedTitle)) {
             $entry->_title($translatedTitle);
         }
@@ -147,17 +150,48 @@ class TranslateExtension extends Minz_Extension {
         if (trim($content) === '') {
             // Nothing to translate
         } elseif (TranslateExtensionService::isSameLanguage($titleLanguage, $targetLang)) {
+            TranslateExtensionService::count('body_same_language');
             TranslateExtensionService::debug('title detected as ' . $titleLanguage . ' (= target), not translating content (feed ' . $feedId . ')');
         } elseif (mb_strlen($content, 'UTF-8') > self::MAX_CONTENT_CHARS) {
+            TranslateExtensionService::count('too_long');
             TranslateExtensionService::debug('content too long (' . mb_strlen($content, 'UTF-8') . ' chars), keeping original (feed ' . $feedId . ')');
         } else {
             $translatedContent = $translateController->translate($content, $targetLang, true, $feedId);
+            self::countOutcome($translateController->lastOutcome, 'body');
             if (!empty($translatedContent)) {
                 $entry->_content($translatedContent);
             }
         }
 
         return $entry;
+    }
+
+    /** Add a controller outcome to the run summary. $what is 'title' or 'body'. */
+    private static function countOutcome(string $outcome, string $what): void {
+        switch ($outcome) {
+            case TranslateExtensionController::OUTCOME_TRANSLATED:
+                TranslateExtensionService::count($what . '_translated');
+                break;
+            case TranslateExtensionController::OUTCOME_BUDGET:
+            case TranslateExtensionController::OUTCOME_SUSPENDED:
+            case TranslateExtensionController::OUTCOME_TOO_LONG:
+            case TranslateExtensionController::OUTCOME_FAILED:
+                TranslateExtensionService::count($outcome);
+                break;
+        }
+    }
+
+    /**
+     * feeds_after_actualize hook: one summary line per user per refresh, always logged.
+     * In CLI (cron, cli/actualize-user.php) it is logged even when nothing was translated; in the web UI only
+     * when something was counted, because the web UI's final commit request translates nothing itself.
+     */
+    public function logRunSummary($feeds = [], $nbNewArticles = 0): void {
+        try {
+            TranslateExtensionService::flushSummary(php_sapi_name() === 'cli');
+        } catch (\Throwable $e) {
+            TranslateExtensionService::log('unexpected ' . get_class($e) . ' while logging the run summary');
+        }
     }
 
     /** Posted string (HTML-escaped, trimmed), or $default when the field was not posted at all (as param() did). */
