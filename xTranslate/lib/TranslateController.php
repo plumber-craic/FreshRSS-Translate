@@ -62,11 +62,16 @@ class TranslateExtensionController {
             return '';
         }
 
+        $firstRequest = false;
         for ($attempt = 0; $attempt <= self::MAX_RETRIES; $attempt++) {
             // Content may only use the first part of the budget; titles may use all of it.
             if (TranslateExtensionService::budgetExceeded()
                 || ($isHtml && TranslateExtensionService::contentBudgetExceeded())) {
                 return '';
+            }
+
+            if ($attempt === 0) {
+                $firstRequest = $service->claimFirstRequest();
             }
 
             $startedAt = microtime(true);
@@ -82,8 +87,13 @@ class TranslateExtensionController {
             }
 
             TranslateExtensionService::log($label . ' ' . $service->lastError . $feedSuffix);
-            if ($attempt >= self::MAX_RETRIES || !$service->isRetryable()) {
+            // A timeout on the very first request may be a cold start (LibreTranslate loads models lazily): retry it once.
+            $coldStart = $attempt === 0 && $firstRequest && $service->isTimeout();
+            if ($attempt >= self::MAX_RETRIES || !($service->isRetryable() || $coldStart)) {
                 break;
+            }
+            if ($coldStart) {
+                TranslateExtensionService::log($label . ' first request of this run timed out, retrying once (service may still be starting up)' . $feedSuffix);
             }
             usleep(self::RETRY_BACKOFF_MS * 1000);
             TranslateExtensionService::addSpent(self::RETRY_BACKOFF_MS / 1000);

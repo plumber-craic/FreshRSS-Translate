@@ -1,7 +1,7 @@
 <?php
 /**
  * CLI test for the HTTP helper, circuit breaker and per-user time budget. Not loaded by the extension.
- * Usage: php tests/run.php   (starts its own `php -S` mock server; takes ~25 s because of the timeout test)
+ * Usage: php tests/run.php   (starts its own `php -S` mock server; takes ~50 s because of the timeout tests)
  */
 declare(strict_types=1);
 
@@ -59,7 +59,7 @@ function freePort(): int {
 $port = freePort();
 $refusedPort = freePort();   // nothing listens here
 // Several workers: the /slow handler keeps sleeping after the client gave up, and must not block later tests.
-$cmd = sprintf('PHP_CLI_SERVER_WORKERS=4 MOCK_HITS_FILE=%s exec %s -S 127.0.0.1:%d %s',
+$cmd = sprintf('PHP_CLI_SERVER_WORKERS=8 MOCK_HITS_FILE=%s exec %s -S 127.0.0.1:%d %s',
     escapeshellarg($hitsFile), escapeshellarg(PHP_BINARY), $port, escapeshellarg(__DIR__ . '/mock_server.php'));
 $server = proc_open($cmd, [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
 register_shutdown_function(function () use ($server, $logFile, $hitsFile) {
@@ -176,7 +176,45 @@ useLibre("$base/slow");
 $t0 = microtime(true);
 $out = $c->translate('Slow title', 'nl', false, 20);
 $dt = microtime(true) - $t0;
-check('timeout: original text, not retried (1 request, ~10 s)', $out === 'Slow title' && $dt < 11.5, sprintf('%.1f s', $dt));
+check('first-request timeout: retried once (cold start), original text', $out === 'Slow title' && hits() === 2 && $dt >= 19.5 && $dt < 22,
+    sprintf('%d requests, %.1f s', hits(), $dt));
+check('first-request timeout: retry logged', countLog('first request of this run timed out, retrying once') === 1);
+resetHits();
+$t0 = microtime(true);
+$out = $c->translate('Slow title 2', 'nl', false, 20);
+$dt = microtime(true) - $t0;
+check('later timeout: not retried (1 request, ~10 s)', $out === 'Slow title 2' && hits() === 1 && $dt < 11.5, sprintf('%.1f s', $dt));
+
+// =====================================================================
+echo "\n3b. Timeouts per type, cold start (test timeouts: title 1 s, content 2 s)\n";
+check('defaults: title 10 s, content 30 s', TranslateExtensionService::TITLE_TIMEOUT_SECONDS === 10
+    && TranslateExtensionService::CONTENT_TIMEOUT_SECONDS === 30);
+
+fresh();
+TranslateExtensionService::setTimeoutsForTesting(1.0, 2.0);
+useLibre("$base/delay15");
+$content = $c->translate('<p>Body</p>', 'nl', true, 20);
+$title = $c->translate('Title', 'nl', false, 20);
+check('1.5 s response: content (2 s timeout) OK, title (1 s timeout) times out', $content === 'NL[html]: <p>Body</p>' && $title === 'Title'
+    && hits() === 2 && countLog('Operation timed out') === 1, 'requests: ' . hits());
+
+fresh();
+TranslateExtensionService::setTimeoutsForTesting(1.0, 2.0);
+useLibre("$base/coldstart");
+$t0 = microtime(true);
+$out = $c->translate('Title', 'nl', false, 20);
+$dt = microtime(true) - $t0;
+check('cold start: first request times out, retry succeeds', $out === 'NL[text]: Title' && hits() === 2, sprintf('%d requests, %.1f s', hits(), $dt));
+check('cold start: logged as timeout + retry, not suspended', countLog('Operation timed out') === 1
+    && countLog('retrying once') === 1 && countLog('suspended') === 0, json_encode(logLines()));
+check('cold start: retry time counts towards the budget', TranslateExtensionService::spent() >= 1.4, sprintf('spent %.2f s', TranslateExtensionService::spent()));
+
+fresh();
+TranslateExtensionService::setTimeoutsForTesting(1.0, 2.0);
+useLibre("$base/slow3");
+for ($i = 1; $i <= 4; $i++) { $c->translate("T$i", 'nl', false, 20); }
+check('always slow: first call 2 requests, then 1 each, suspended after 3 calls', hits() === 4 && countLog('suspended') === 1
+    && countLog('retrying once') === 1, 'requests: ' . hits());
 
 // =====================================================================
 echo "\n4. Time budget\n";

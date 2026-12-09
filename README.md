@@ -67,7 +67,9 @@ Choose from three translation providers:
 - When using DeeplX, ensure your instance is properly deployed and the API address is correct
 - Use translation services responsibly to avoid rate limiting or IP bans
 - All requests are made with PHP's cURL extension (always present, FreshRSS requires it) with a
-  3 s connect timeout and a 10 s total timeout.
+  3 s connect timeout and a total timeout of 10 s for titles and 30 s for article content.
+  If the very first request to a service in a refresh run times out, it is retried once, because
+  LibreTranslate loads a language model on first use. Other timeouts are not retried.
 - **TLS certificates are verified.** Older versions disabled certificate verification for
   LibreTranslate; this fork does not. If your LibreTranslate instance uses a self-signed
   certificate, either give it a certificate from a trusted CA (e.g. Let's Encrypt), add your
@@ -82,8 +84,8 @@ Choose from three translation providers:
 
 ## Development
 
-`php tests/run.php` runs a CLI test of the HTTP helper, circuit breaker and time budget against
-a local `php -S` mock server (takes about 25 seconds). The tests are not loaded by the extension.
+`php tests/run.php` runs a CLI test of the HTTP helper, timeouts, circuit breaker and time budget against
+a local `php -S` mock server (takes about a minute). The tests are not loaded by the extension.
 
 ## Changelog
 

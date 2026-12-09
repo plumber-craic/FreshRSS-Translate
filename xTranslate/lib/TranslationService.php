@@ -9,6 +9,10 @@ class TranslateExtensionService {
      * so the rest stays reserved for titles (a body takes much longer than a title on a slow service).
      */
     public const CONTENT_BUDGET_RATIO = 0.5;
+    /** Request timeout for titles (seconds). */
+    public const TITLE_TIMEOUT_SECONDS = 10;
+    /** Request timeout for article content (seconds); a body takes much longer than a title on a CPU-only service. */
+    public const CONTENT_TIMEOUT_SECONDS = 30;
     /** Upper limit for the TranslationTimeBudget setting (seconds). */
     public const MAX_TIME_BUDGET_SECONDS = 900;
 
@@ -18,6 +22,10 @@ class TranslateExtensionService {
     private static $failures = [];
     /** @var array<string,bool> breaker keys suspended for the rest of the process */
     private static $suspended = [];
+    /** @var array<string,bool> breaker keys that have had their first request in this process */
+    private static $requested = [];
+    /** @var array{0:float,1:float}|null test-only [title, content] timeouts in seconds */
+    private static $timeoutsOverride = null;
 
     // Per-user state: reset when the active FreshRSS user changes (see syncUser()).
     /** @var string|null user the budget below belongs to (null = none yet) */
@@ -48,6 +56,8 @@ class TranslateExtensionService {
      * (LibreTranslate: detectedLanguage.language; Google: response[2]); null when not reported (DeepLX).
      */
     public $lastDetectedLanguage = null;
+    /** @var float timeout for the request(s) of the current translate() call, in seconds */
+    private $requestTimeout = self::TITLE_TIMEOUT_SECONDS;
 
     public function __construct($serviceType) {
         $this->serviceType = $serviceType;
@@ -145,13 +155,41 @@ class TranslateExtensionService {
 
     /**
      * Worth one retry: connection errors other than timeouts, and HTTP 5xx.
-     * Never 429/403 (back off) or other 4xx, and not timeouts (a retry would cost another 10 s).
+     * Never 429/403 (back off) or other 4xx, and not timeouts (a retry would cost another full timeout);
+     * the controller makes one exception for a timeout on the first request (see claimFirstRequest()).
      */
     public function isRetryable(): bool {
         if ($this->lastStatus === 0) {
             return $this->lastCurlErrno !== 0 && $this->lastCurlErrno !== CURLE_OPERATION_TIMEDOUT;
         }
         return $this->lastStatus >= 500;
+    }
+
+    /** The last request timed out (cURL error 28). */
+    public function isTimeout(): bool {
+        return $this->lastStatus === 0 && $this->lastCurlErrno === CURLE_OPERATION_TIMEDOUT;
+    }
+
+    /**
+     * True only for the first request to this service/endpoint in this PHP process (and marks it as done).
+     * LibreTranslate loads a language model on first use, which can take longer than the timeout, so
+     * a timeout on the first request is retried once before it counts towards the circuit breaker.
+     */
+    public function claimFirstRequest(): bool {
+        $key = $this->breakerKey();
+        if (isset(self::$requested[$key])) {
+            return false;
+        }
+        self::$requested[$key] = true;
+        return true;
+    }
+
+    /** Timeout in seconds for a title ($isHtml false) or content ($isHtml true) request. */
+    public static function timeoutFor(bool $isHtml): float {
+        if (self::$timeoutsOverride !== null) {
+            return self::$timeoutsOverride[$isHtml ? 1 : 0];
+        }
+        return (float)($isHtml ? self::CONTENT_TIMEOUT_SECONDS : self::TITLE_TIMEOUT_SECONDS);
     }
 
     /**
@@ -254,6 +292,8 @@ class TranslateExtensionService {
     public static function resetState(): void {
         self::$failures = [];
         self::$suspended = [];
+        self::$requested = [];
+        self::$timeoutsOverride = null;
         self::$budgetUser = null;
         self::$spent = 0.0;
         self::$budgetLogged = false;
@@ -278,6 +318,11 @@ class TranslateExtensionService {
         return $d !== '' && $d !== 'auto' && $d === $primary($target);
     }
 
+    /** Test-only: shorter [title, content] timeouts in seconds (null = use the class constants). */
+    public static function setTimeoutsForTesting(?float $title, ?float $content = null): void {
+        self::$timeoutsOverride = $title === null ? null : [$title, $content ?? $title];
+    }
+
     /** One-line, at most $max characters (plus an ellipsis) version of $text for debug logs. */
     public static function snippet(?string $text, int $max = 200): string {
         $text = preg_replace('/\s+/u', ' ', (string)$text) ?? (string)$text;
@@ -297,6 +342,7 @@ class TranslateExtensionService {
         $this->lastStatus = 0;
         $this->lastCurlErrno = 0;
         $this->lastDetectedLanguage = null;
+        $this->requestTimeout = self::timeoutFor((bool)$isHtml);
         switch ($this->serviceType) {
             case 'deeplx':
                 return $this->translateWithDeeplx($text, $targetLang);
@@ -313,9 +359,11 @@ class TranslateExtensionService {
      *
      * @param string $method 'GET' or 'POST'
      * @param string[] $headers raw header lines, e.g. 'Content-Type: application/json'
+     * @param float $timeout total timeout in seconds (the connect timeout stays 3 s)
      * @return array{status:int, body:?string, error:string, errno:int} status 0 + non-empty error on transport failure
      */
-    public static function httpRequest(string $method, string $url, ?string $body = null, array $headers = []): array {
+    public static function httpRequest(string $method, string $url, ?string $body = null, array $headers = [],
+                                       float $timeout = self::TITLE_TIMEOUT_SECONDS): array {
         $ch = curl_init($url);
         if ($ch === false) {
             return ['status' => 0, 'body' => null, 'error' => 'curl_init failed', 'errno' => 0];
@@ -323,7 +371,7 @@ class TranslateExtensionService {
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CONNECTTIMEOUT => 3,
-            CURLOPT_TIMEOUT => 10,
+            CURLOPT_TIMEOUT_MS => (int)round($timeout * 1000),
             CURLOPT_FOLLOWLOCATION => true,
             CURLOPT_MAXREDIRS => 3,
             CURLOPT_HTTPHEADER => $headers,
@@ -358,7 +406,7 @@ class TranslateExtensionService {
             self::debug($service . ' request body: ' . self::snippet($debugBody ?? $body));
         }
 
-        $res = self::httpRequest($method, $url, $body, $headers);
+        $res = self::httpRequest($method, $url, $body, $headers, $this->requestTimeout);
         $this->lastStatus = $res['status'];
         $this->lastCurlErrno = $res['errno'];
         self::debug($service . ' response HTTP ' . $res['status'] . ': ' . self::snippet($res['body']));

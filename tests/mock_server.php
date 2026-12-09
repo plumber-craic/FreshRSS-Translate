@@ -43,9 +43,24 @@ switch ($segment) {
     case 'err429':
         json_out(429, ['error' => 'Too many requests']);
         break;
-    case 'slow':    // longer than CURLOPT_TIMEOUT (10 s)
+    case 'slow':    // longer than the default title timeout (10 s)
         sleep(12);
         json_out(200, ['translatedText' => 'too late']);
+        break;
+    case 'slow3':   // always 3 s (tests use 1 s title / 2 s content timeouts)
+        sleep(3);
+        json_out(200, ['translatedText' => 'too late']);
+        break;
+    case 'delay15': // success after 1.5 s: longer than the test title timeout, shorter than the test content timeout
+        usleep(1500000);
+        json_out(200, ['translatedText' => 'NL[' . ($req['format'] ?? '?') . ']: ' . ($req['q'] ?? '')]);
+        break;
+    case 'coldstart': // first request takes 3 s (model loading), later ones answer at once
+        $n = is_string($hits) && $hits !== '' ? substr_count((string)file_get_contents($hits), "/coldstart/") : 0;
+        if ($n <= 1) {
+            sleep(3);
+        }
+        json_out(200, ['translatedText' => 'NL[' . ($req['format'] ?? '?') . ']: ' . ($req['q'] ?? '')]);
         break;
     case 'redirect':
         http_response_code(302);
