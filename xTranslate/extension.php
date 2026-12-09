@@ -8,15 +8,12 @@ class TranslateExtension extends Minz_Extension {
     public const MAX_CONTENT_CHARS = 20000;
 
     public function init() {
-        error_log('Translate: Plugin initializing...');
-        
         if (!extension_loaded('mbstring')) {
-            error_log('Translate plugin requires PHP mbstring extension');
+            error_log('xTranslate: requires the PHP mbstring extension');
         }
         
         if (php_sapi_name() == 'cli') {
             if (!FreshRSS_Context::$user_conf) {
-                error_log('Translate: No user context in CLI mode');
                 $username = 'default';
                 FreshRSS_Context::$user_conf = new FreshRSS_UserConfiguration($username);
                 FreshRSS_Context::$user_conf->load();
@@ -47,8 +44,6 @@ class TranslateExtension extends Minz_Extension {
         }
 
         FreshRSS_Context::$user_conf->save();
-
-        error_log('Translate: Hooks registered');
     }
 
     public function handleConfigureAction() {
@@ -60,7 +55,6 @@ class TranslateExtension extends Minz_Extension {
             FreshRSS_Context::$user_conf->TargetLanguage = $targetLanguage;
             
             $translateTitles = Minz_Request::param('TranslateTitles', array());
-            error_log("Translate: Saving translation config: " . json_encode($translateTitles));
             
             if (!is_array($translateTitles)) {
                 $translateTitles = array();
@@ -79,12 +73,11 @@ class TranslateExtension extends Minz_Extension {
 
             // Unchecked checkboxes are not posted, so store an explicit '0'.
             FreshRSS_Context::$user_conf->TranslateContent = Minz_Request::paramBoolean('TranslateContent') ? '1' : '0';
+            FreshRSS_Context::$user_conf->DebugLogging = Minz_Request::paramBoolean('DebugLogging') ? '1' : '0';
 
-            $saveResult = FreshRSS_Context::$user_conf->save();
-            error_log("Translate: Config save result: " . ($saveResult ? 'success' : 'failed'));
-            
-            error_log("Translate: Saved config verification: " . 
-                json_encode(FreshRSS_Context::$user_conf->TranslateTitles));
+            if (!FreshRSS_Context::$user_conf->save()) {
+                TranslateExtensionService::log('failed to save configuration');
+            }
         }
     }
 
@@ -110,6 +103,9 @@ class TranslateExtension extends Minz_Extension {
         if (FreshRSS_Context::$user_conf->hasParam('TranslateContent')) {
             FreshRSS_Context::$user_conf->TranslateContent = null;
         }
+        if (FreshRSS_Context::$user_conf->hasParam('DebugLogging')) {
+            FreshRSS_Context::$user_conf->DebugLogging = null;
+        }
         FreshRSS_Context::$user_conf->save();
     }
 
@@ -125,19 +121,15 @@ class TranslateExtension extends Minz_Extension {
             }
         }
         
-        error_log("Translate: processing entry");
         $feedId = $entry->feed()->id();
         $targetLang = FreshRSS_Context::$user_conf->TargetLanguage ?? 'en';
         
         if (isset(FreshRSS_Context::$user_conf->TranslateTitles[$feedId]) && 
             FreshRSS_Context::$user_conf->TranslateTitles[$feedId] == '1') {
             $title = $entry->title();
-            error_log("Original title: " . $title);
             
             $translateController = new TranslateExtensionController();
-            $translatedTitle = $translateController->translate($title, $targetLang);
-            
-            error_log("Translated title: " . ($translatedTitle ?: 'translation failed'));
+            $translatedTitle = $translateController->translate($title, $targetLang, false, $feedId);
             
             if (!empty($translatedTitle)) {
                 $entry->_title($translatedTitle);
@@ -152,11 +144,10 @@ class TranslateExtension extends Minz_Extension {
             if (trim($content) === '') {
                 // Nothing to translate
             } elseif (mb_strlen($content, 'UTF-8') > self::MAX_CONTENT_CHARS) {
-                error_log("Translate: content too long (" . mb_strlen($content, 'UTF-8') . " chars), keeping original");
+                TranslateExtensionService::debug('content too long (' . mb_strlen($content, 'UTF-8') . ' chars), keeping original (feed ' . $feedId . ')');
             } else {
-                error_log("Translating content...");
                 $translateController = new TranslateExtensionController();
-                $translatedContent = $translateController->translate($content, $targetLang, true);
+                $translatedContent = $translateController->translate($content, $targetLang, true, $feedId);
                 
                 if (!empty($translatedContent)) {
                     $entry->_content($translatedContent);

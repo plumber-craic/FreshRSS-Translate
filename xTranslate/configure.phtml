@@ -57,6 +57,17 @@
     </div>
 
     <div class="form-group">
+        <label class="group-name" for="debug-logging">Debug logging:</label>
+        <div class="group-controls">
+            <label class="checkbox" for="debug-logging">
+                <input type="checkbox" id="debug-logging" name="DebugLogging" value="1" <?php echo TranslateExtensionService::isDebug() ? 'checked="checked"' : ''; ?>>
+                Also log request URLs, HTTP status and short (max. 200 characters) request/response snippets.
+                These can contain article text. Failures are always logged as one short line.
+            </label>
+        </div>
+    </div>
+
+    <div class="form-group">
         <label class="group-name">Feed Translation Settings:</label>
         <div class="group-controls">
             <?php 
