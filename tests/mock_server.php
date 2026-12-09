@@ -27,6 +27,12 @@ switch ($segment) {
         usleep(600000);
         json_out(200, ['translatedText' => 'NL: ' . ($req['q'] ?? '')]);
         break;
+    case 'slowcontent': // titles answer at once, content (format=html) after 0.6 s
+        if (($req['format'] ?? '') === 'html') {
+            usleep(600000);
+        }
+        json_out(200, ['translatedText' => 'NL[' . ($req['format'] ?? '?') . ']: ' . ($req['q'] ?? '')]);
+        break;
     case 'err500':
         json_out(500, ['error' => 'internal error']);
         break;

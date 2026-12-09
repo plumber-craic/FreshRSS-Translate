@@ -218,6 +218,21 @@ check('TranslationTimeBudget: missing/0/text -> 60, capped at 900',
     && TranslateExtensionService::normalizeTimeBudget('abc') === 60 && TranslateExtensionService::normalizeTimeBudget('120') === 120
     && TranslateExtensionService::normalizeTimeBudget(5000) === 900);
 
+fresh();
+useLibre("$base/slowcontent");
+TranslateExtensionService::setTimeBudgetForTesting(2.0);
+$ext = (new ReflectionClass('TranslateExtension'))->newInstanceWithoutConstructor();
+$titles = 0; $bodies = 0;
+for ($i = 1; $i <= 10; $i++) {
+    $e = $ext->translateEntry(new StubEntry(20, "Title $i", "<p>Body $i</p>"));
+    $titles += (int)str_starts_with($e->t, 'NL[text]');
+    $bodies += (int)str_starts_with($e->c, 'NL[html]');
+}
+check('slow content, 2 s budget: bodies stop at the 50% reserve, all 10 titles still translated',
+    $titles === 10 && $bodies === 2 && hits() === 12, "titles $titles, bodies $bodies, requests " . hits()
+    . sprintf(', spent %.2f s', TranslateExtensionService::spent()));
+check('CONTENT_BUDGET_RATIO is 0.5', TranslateExtensionService::CONTENT_BUDGET_RATIO === 0.5);
+
 // =====================================================================
 echo "\n5. Entry hook never throws, content setting\n";
 fresh();

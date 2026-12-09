@@ -53,8 +53,9 @@ Choose from three translation providers:
 - **Time budget per refresh**: How long (in seconds, default 60, max. 900) the extension may spend
   waiting for the translation service during one feed refresh. Only time spent on translation
   requests counts, not the time FreshRSS needs to fetch feeds. The cron job refreshes all users in
-  one run; each user gets their own budget. When the budget is used up, the remaining articles
-  keep their original text (they are not translated later).
+  one run; each user gets their own budget. Article content is only translated during the first
+  half of the budget; the second half is reserved for titles, which are much quicker. When the
+  budget is used up, the remaining articles keep their original text (they are not translated later).
 - **Debug logging**: Off by default. Failures are always logged as one short line starting with
   `xTranslate:`. When on, request URLs, HTTP status and short (max. 200 characters)
   request/response snippets are logged too; these can contain article text.

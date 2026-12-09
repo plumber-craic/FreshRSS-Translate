@@ -4,6 +4,11 @@ class TranslateExtensionService {
     public const MAX_CONSECUTIVE_FAILURES = 3;
     /** Default translation time budget per user per refresh run, in seconds (user setting TranslationTimeBudget). */
     public const TIME_BUDGET_SECONDS = 60;
+    /**
+     * Article content is only translated while less than this share of the time budget is used,
+     * so the rest stays reserved for titles (a body takes much longer than a title on a slow service).
+     */
+    public const CONTENT_BUDGET_RATIO = 0.5;
     /** Upper limit for the TranslationTimeBudget setting (seconds). */
     public const MAX_TIME_BUDGET_SECONDS = 900;
 
@@ -21,6 +26,8 @@ class TranslateExtensionService {
     private static $spent = 0.0;
     /** @var bool */
     private static $budgetLogged = false;
+    /** @var bool */
+    private static $contentBudgetLogged = false;
     /** @var float|null test-only override of the user setting */
     private static $timeBudgetOverride = null;
 
@@ -166,6 +173,7 @@ class TranslateExtensionService {
         self::$budgetUser = $user;
         self::$spent = 0.0;
         self::$budgetLogged = false;
+        self::$contentBudgetLogged = false;
     }
 
     /** The active user's time budget in seconds: setting TranslationTimeBudget, default TIME_BUDGET_SECONDS. */
@@ -217,6 +225,22 @@ class TranslateExtensionService {
         return true;
     }
 
+    /**
+     * True once the active user has used CONTENT_BUDGET_RATIO of their budget: from then on only titles
+     * are translated, until the full budget is used.
+     */
+    public static function contentBudgetExceeded(): bool {
+        $limit = self::timeBudget() * self::CONTENT_BUDGET_RATIO;
+        if (self::spent() < $limit) {
+            return false;
+        }
+        if (!self::$contentBudgetLogged) {
+            self::$contentBudgetLogged = true;
+            self::debug('content share of the time budget (' . self::formatSeconds($limit) . ' s) used up; translating titles only');
+        }
+        return true;
+    }
+
     private static function formatSeconds(float $seconds): string {
         return rtrim(rtrim(number_format($seconds, 1, '.', ''), '0'), '.');
     }
@@ -228,6 +252,7 @@ class TranslateExtensionService {
         self::$budgetUser = null;
         self::$spent = 0.0;
         self::$budgetLogged = false;
+        self::$contentBudgetLogged = false;
         self::$timeBudgetOverride = null;
     }
 

@@ -59,7 +59,9 @@ class TranslateExtensionController {
         }
 
         for ($attempt = 0; $attempt <= self::MAX_RETRIES; $attempt++) {
-            if (TranslateExtensionService::budgetExceeded()) {
+            // Content may only use the first part of the budget; titles may use all of it.
+            if (TranslateExtensionService::budgetExceeded()
+                || ($isHtml && TranslateExtensionService::contentBudgetExceeded())) {
                 return '';
             }
 
