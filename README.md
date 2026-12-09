@@ -50,6 +50,13 @@ Choose from three translation providers:
 
 - When using DeeplX, ensure your instance is properly deployed and the API address is correct
 - Use translation services responsibly to avoid rate limiting or IP bans
+- All requests are made with PHP's cURL extension (always present, FreshRSS requires it) with a
+  3 s connect timeout and a 10 s total timeout.
+- **TLS certificates are verified.** Older versions disabled certificate verification for
+  LibreTranslate; this fork does not. If your LibreTranslate instance uses a self-signed
+  certificate, either give it a certificate from a trusted CA (e.g. Let's Encrypt), add your
+  CA to the system trust store used by PHP/cURL, or, when LibreTranslate runs on the same host,
+  use plain `http://127.0.0.1:<port>`.
 
 ## License
 

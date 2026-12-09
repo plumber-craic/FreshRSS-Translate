@@ -25,6 +25,42 @@ class TranslateExtensionService {
         }
     }
 
+    /**
+     * Shared HTTP helper for all services (cURL; file_get_contents' http:// wrapper is not
+     * reliably available in every FreshRSS/PHP-FPM context).
+     *
+     * @param string $method 'GET' or 'POST'
+     * @param string[] $headers raw header lines, e.g. 'Content-Type: application/json'
+     * @return array{status:int, body:?string, error:string} status 0 + non-empty error on transport failure
+     */
+    public static function httpRequest(string $method, string $url, ?string $body = null, array $headers = []): array {
+        $ch = curl_init($url);
+        if ($ch === false) {
+            return ['status' => 0, 'body' => null, 'error' => 'curl_init failed'];
+        }
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 3,
+            CURLOPT_TIMEOUT => 10,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS => 3,
+            CURLOPT_HTTPHEADER => $headers,
+        ]);
+        if (strtoupper($method) === 'POST') {
+            curl_setopt($ch, CURLOPT_POST, true);
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $body ?? '');
+        }
+        $result = curl_exec($ch);
+        $status = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $error = $result === false ? curl_error($ch) : '';
+        // No curl_close(): a no-op since PHP 8.0 and deprecated in 8.5; the handle is freed when $ch goes out of scope.
+        return [
+            'status' => $status,
+            'body' => is_string($result) ? $result : null,
+            'error' => $error,
+        ];
+    }
+
     private function translateWithLibre($text, $targetLang) {
         if (empty($text)) {
             return '';
@@ -48,41 +84,26 @@ class TranslateExtensionService {
         error_log("LibreTranslate Request URL: " . $apiUrl);
         error_log("LibreTranslate Request Data: " . $jsonData);
 
-        $options = array(
-            'http' => array(
-                'header' => array(
-                    'Content-Type: application/json',
-                    'Content-Length: ' . strlen($jsonData)
-                ),
-                'method' => 'POST',
-                'content' => $jsonData,
-                'timeout' => 10,
-                'ignore_errors' => true
-            ),
-            'ssl' => array(
-                'verify_peer' => false,
-                'verify_peer_name' => false,
-                'allow_self_signed' => true
-            )
-        );
-
-        $context = stream_context_create($options);
-
         try {
-            $result = @file_get_contents($apiUrl, false, $context);
-            
-            $responseHeaders = $http_response_header ?? array();
-            $statusLine = $responseHeaders[0] ?? '';
-            error_log("LibreTranslate Response Status: " . $statusLine);
-            
-            if ($result === FALSE) {
-                error_log("LibreTranslate API request failed - No Response");
+            $res = self::httpRequest('POST', $apiUrl, $jsonData, [
+                'Content-Type: application/json',
+                'Content-Length: ' . strlen($jsonData),
+            ]);
+            error_log("LibreTranslate Response Status: " . $res['status']);
+
+            if ($res['error'] !== '') {
+                error_log("LibreTranslate API request failed - cURL error: " . $res['error']);
                 return $text;
             }
-
+            $result = (string)$res['body'];
             error_log("LibreTranslate Raw Response: " . $result);
-            
+
             $response = json_decode($result, true);
+            if ($res['status'] < 200 || $res['status'] >= 300) {
+                $msg = is_array($response) && isset($response['error']) ? (string)$response['error'] : '';
+                error_log("LibreTranslate API request failed - HTTP " . $res['status'] . ($msg !== '' ? ": " . $msg : ''));
+                return $text;
+            }
             if (json_last_error() !== JSON_ERROR_NONE) {
                 error_log("LibreTranslate JSON decode error: " . json_last_error_msg());
                 return $text;
@@ -116,23 +137,18 @@ class TranslateExtensionService {
 
         $url = $this->googleBaseUrl . '?' . $queryParams;
 
-        $options = [
-            'http' => [
-                'method' => 'GET',
-                'header' => "Content-Type: application/x-www-form-urlencoded\r\n",
-                'timeout' => 3,
-            ],
-        ];
-
-        $context = stream_context_create($options);
-
         try {
-            $result = @file_get_contents($url, false, $context);
-            if ($result === FALSE) {
-                throw new Exception("Failed to get content from Google Translate API.");
+            $res = self::httpRequest('GET', $url, null, [
+                'Content-Type: application/x-www-form-urlencoded',
+            ]);
+            if ($res['error'] !== '') {
+                throw new Exception("Google Translate request failed: cURL error: " . $res['error']);
+            }
+            if ($res['status'] < 200 || $res['status'] >= 300) {
+                throw new Exception("Google Translate request failed: HTTP " . $res['status']);
             }
 
-            $response = json_decode($result, true);
+            $response = json_decode((string)$res['body'], true);
             if (!empty($response[0][0][0])) {
                 $translatedText = $response[0][0][0];
             } else {
@@ -168,28 +184,22 @@ class TranslateExtensionService {
             'target_lang' => $deeplTargetLang
         ]);
 
-        $options = [
-            'http' => [
-                'header' => "Content-Type: application/json\r\n",
-                'method' => 'POST',
-                'content' => $postData,
-                'timeout' => 3,
-            ]
-        ];
-
-        $context = stream_context_create($options);
-
         try {
-            $result = file_get_contents($this->deeplxBaseUrl, false, $context);
-            if ($result === FALSE) {
-                throw new Exception("Failed to get content from DeeplX API.");
+            $res = self::httpRequest('POST', (string)$this->deeplxBaseUrl, $postData, [
+                'Content-Type: application/json',
+            ]);
+            if ($res['error'] !== '') {
+                throw new Exception("DeeplX request failed: cURL error: " . $res['error']);
+            }
+            if ($res['status'] < 200 || $res['status'] >= 300) {
+                throw new Exception("DeeplX request failed: HTTP " . $res['status']);
             }
 
-            $response = json_decode($result, true);
+            $response = json_decode((string)$res['body'], true);
             if (isset($response['data']) && !empty($response['data'])) {
                 $translatedText = $response['data'];
             } else {
-                throw new Exception("DeeplX API returned an empty translation. Response code: " . $response['code']);
+                throw new Exception("DeeplX API returned an empty translation. Response code: " . ($response['code'] ?? 'n/a'));
             }
         } catch (Exception $e) {
             error_log("Error in DeeplX translation: " . $e->getMessage());
